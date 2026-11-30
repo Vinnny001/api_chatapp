@@ -9,6 +9,7 @@ import {
   User,
   activeDevices,
   config,
+  isDisabled,
   pushLoginRequest,
   pushLoginRequestDone,
   readTokenIgnoringExpiry,
@@ -24,6 +25,15 @@ import { requireAuth } from '../middleware/auth.js';
 import { HttpError, handle } from '../middleware/errors.js';
 import { selfView } from '../admin.js';
 import { normalizePhone, phoneVariants } from '../phone.js';
+
+/** Why a switched-off account can't sign in (a suspension says until when). */
+const disabledError = (user) =>
+  new HttpError(
+    403,
+    user.disabledUntil
+      ? `This account is suspended until ${new Date(user.disabledUntil).toUTCString().replace(/ GMT$/, ' UTC')}. Contact support.`
+      : 'This account has been disabled. Contact support.'
+  );
 
 // Stored in international form (+2547...) so every account's number has one spelling.
 const phoneSchema = z
@@ -182,7 +192,8 @@ router.post(
     if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
       throw new HttpError(400, 'Invalid credentials');
     }
-    if (user.disabled) throw new HttpError(403, 'This account has been disabled. Contact support.');
+    if (isDisabled(user)) throw disabledError(user);
+    if (user.disabled) await User.updateOne({ _id: user._id }, { $unset: { disabled: 1, disabledUntil: 1 } }); // (a suspension that ran out)
     if (user.emailVerified === false) return res.json(pendingSession(user, await trySendCode(user, 'verify')));
 
     // The same phone/browser signing in again after its sign-in ran out (or after logging out
@@ -290,7 +301,8 @@ async function collect(request, req, res) {
   const taken = await LoginRequest.findOneAndUpdate({ _id: request._id, status: 'approved' }, { $set: { status: 'used' } }, { new: true });
   if (!taken) throw new HttpError(410, 'This sign-in was already completed');
   const user = await User.findById(request.user);
-  if (!user || user.disabled) throw new HttpError(403, 'This account has been disabled. Contact support.');
+  if (!user) throw new HttpError(403, 'This account has been disabled. Contact support.');
+  if (isDisabled(user)) throw disabledError(user);
   const { token } = await startSession(user, {
     name: request.name,
     platform: request.platform,
@@ -439,7 +451,7 @@ router.post(
   handle(async (req, res) => {
     const { email } = z.object({ email: z.string().trim().toLowerCase().email('Enter a valid email') }).parse(req.body);
     const user = await User.findOne({ email });
-    if (user && !user.disabled) await trySendCode(user, 'reset');
+    if (user && !isDisabled(user)) await trySendCode(user, 'reset');
     res.json({ ok: true });
   })
 );
@@ -458,7 +470,7 @@ router.post(
       })
       .parse(req.body);
     const found = await User.findOne({ email });
-    if (!found || found.disabled) throw new HttpError(400, 'Wrong code. Check the email and try again.');
+    if (!found || isDisabled(found)) throw new HttpError(400, 'Wrong code. Check the email and try again.');
     await checkCode(found._id, 'reset', code);
     // Entering a code sent to the email also proves the address is theirs.
     const user = await User.findByIdAndUpdate(

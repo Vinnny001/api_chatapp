@@ -6,6 +6,7 @@ import { HttpError, handle } from '../middleware/errors.js';
 import { selfView } from '../admin.js';
 import { broadcastConversation, emitToConversations } from '../realtime.js';
 import { Report } from '../models/Report.js';
+import { tellAdmins } from '../staff.js';
 import { phoneVariants } from '../phone.js';
 import { usernameSchema } from './auth.js';
 
@@ -282,6 +283,7 @@ router.post(
     }
     await Report.create({ reporter: req.userId, reported: reportedId, reason, details, conversation: conversationId, messages });
     if (block) await setBlocked(req.userId, reportedId, true);
+    tellAdmins('report').catch(() => {}); // (the admin page shows it at once)
     res.status(201).json({ ok: true, blocked: block });
   })
 );

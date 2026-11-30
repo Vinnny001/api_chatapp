@@ -3,7 +3,7 @@ import mongoose from 'mongoose';
 import { z } from 'zod';
 import { USER_FIELDS, User, publicUser } from '#shared';
 import { HttpError, handle } from '../middleware/errors.js';
-import { emitToUser } from '../realtime.js';
+import { tellTicket as tell } from '../staff.js';
 import { SupportTicket } from '../models/SupportTicket.js';
 import { isAdminEmail } from '../admin.js';
 
@@ -12,17 +12,6 @@ import { isAdminEmail } from '../admin.js';
 const router = Router();
 const TOPICS = ['account', 'devices', 'messages', 'calls', 'groups', 'status', 'privacy', 'other'];
 const text = z.string().trim().min(1, 'Write a message').max(4000);
-const SUPPORT_UPDATE = 'support:update'; // { id } to the user and the admins
-
-async function admins() {
-  const emails = (process.env.ADMIN_EMAILS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
-  return emails.length ? User.find({ email: { $in: emails } }, '_id').lean() : [];
-}
-async function tell(ticket) {
-  emitToUser(ticket.user, SUPPORT_UPDATE, { id: String(ticket._id) });
-  for (const a of await admins()) emitToUser(a._id, SUPPORT_UPDATE, { id: String(ticket._id) });
-}
-
 const view = (t, { user } = {}) => ({
   id: String(t._id),
   topic: t.topic,

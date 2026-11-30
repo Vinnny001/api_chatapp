@@ -7,6 +7,9 @@ import { User } from './models/User.js';
 export const DEVICE_ACTIVE_MS = 90 * 24 * 3600 * 1000;
 const TOUCH_EVERY_MS = 5 * 60 * 1000;
 
+/** Switched off by an admin right now (a suspension that has run out doesn't count). */
+export const isDisabled = (user) => !!user?.disabled && !(user.disabledUntil && new Date(user.disabledUntil).getTime() <= Date.now());
+
 /**
  * Checks a login token against the database: the account exists and isn't disabled, the
  * token isn't older than the last "sign out everywhere", and its device hasn't been signed
@@ -27,8 +30,8 @@ export async function check(token) {
   const payload = readToken(token);
   if (!payload) return { reason: tokenProblem(token) || 'invalid' };
   const userId = payload.sub;
-  const user = await User.findById(userId, 'disabled sessionsValidAfter').lean();
-  if (!user || user.disabled) return { reason: 'revoked' };
+  const user = await User.findById(userId, 'disabled disabledUntil sessionsValidAfter').lean();
+  if (!user || isDisabled(user)) return { reason: 'revoked' };
   if (user.sessionsValidAfter && payload.iat * 1000 < user.sessionsValidAfter.getTime()) return { reason: 'revoked' };
   if (!payload.did) return { session: { userId, deviceId: null, historyFrom: null } };
   const device = await Device.findOne({ _id: payload.did, user: userId }, 'revokedAt signedOutAt lastActiveAt historyFrom').lean();

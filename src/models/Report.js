@@ -16,6 +16,15 @@ const reportSchema = new mongoose.Schema(
     status: { type: String, enum: ['open', 'dismissed', 'actioned'], default: 'open' },
     reviewedBy: { type: ObjectId, ref: 'User' },
     reviewedAt: Date,
+    // How it was handled: dismissed | handled | warned | suspended | disabled (+ days for a
+    // suspension), the admins' own note, and whether the reporter was told.
+    resolution: {
+      _id: false,
+      action: { type: String, enum: ['dismissed', 'handled', 'warned', 'suspended', 'disabled'] },
+      days: Number,
+      note: { type: String, maxlength: 1000 },
+      reporterTold: Boolean,
+    },
   },
   { timestamps: true }
 );

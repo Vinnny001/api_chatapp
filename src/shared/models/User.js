@@ -25,6 +25,8 @@ const userSchema = new mongoose.Schema(
     sessionsValidAfter: { type: Date, default: undefined },
     // Switched off by an admin: can't sign in or use the app.
     disabled: { type: Boolean, default: undefined },
+    // A suspension (disabled for a while): works again after this time. Unset = until enabled.
+    disabledUntil: { type: Date, default: undefined },
     // People this user blocked (they can't message, call or see them).
     blocked: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }], default: undefined },
     avatarUrl: { type: String, default: null },
