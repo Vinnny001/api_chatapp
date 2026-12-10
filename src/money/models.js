@@ -11,10 +11,12 @@ const walletSchema = new mongoose.Schema(
     user: { type: ObjectId, ref: 'User', required: true, unique: true },
     status: { type: String, enum: ['active', 'closed'], default: 'active' },
     fullName: { type: String, required: true, maxlength: 80 }, // as on the ID (and on M-Pesa)
-    idType: { type: String, enum: ['national_id', 'passport'], required: true },
-    // The ID number itself isn't kept readable: a keyed hash (one wallet per ID) and its end.
-    idHash: { type: String, required: true, unique: true },
-    idLast: { type: String, required: true },
+    // A personal wallet doesn't ask for the ID number any more (older wallets have one). Group
+    // roles need full ID verification instead (RoleVerification).
+    idType: { type: String, enum: ['national_id', 'passport'], default: undefined },
+    // The ID number itself isn't kept readable: a keyed hash and its end.
+    idHash: { type: String, default: undefined },
+    idLast: { type: String, default: undefined },
     dateOfBirth: { type: Date, required: true },
     phone: { type: String, required: true }, // the account's number at opt-in (+2547…)
     // Every document accepted: which version, when, from where (WAL-07, PRV-06).
@@ -31,19 +33,27 @@ const walletSchema = new mongoose.Schema(
     pinHash: { type: String, required: true, select: false },
     pinFails: { type: Number, default: 0 },
     pinLockedUntil: { type: Date, default: undefined },
-    // Where withdrawals go (own number only). It counts as confirmed once a top-up has come from
-    // it (the owner typed their M-Pesa PIN on that phone). A changed number waits 24 hours.
+    // Where withdrawals go (own number only). A changed number waits 24 hours (WAL-10).
     destination: {
       _id: false,
       phone: String,
       setAt: Date,
       holdUntil: Date,
     },
-    verifiedPhones: { type: [String], default: [] },
+    verifiedPhones: { type: [String], default: [] }, // numbers that have topped up (information only)
     closedAt: Date,
   },
   { timestamps: true }
 );
+walletSchema.index({ idHash: 1 }, { unique: true, partialFilterExpression: { idHash: { $type: 'string' } } });
+
+/** The first wallets had a unique index on idHash for every wallet: replace it with the partial one. */
+export async function fixWalletIndexes() {
+  const indexes = await Wallet.collection.indexes().catch(() => []);
+  const old = indexes.find((i) => i.name === 'idHash_1' && !i.partialFilterExpression);
+  if (old) await Wallet.collection.dropIndex('idHash_1');
+  await Wallet.createIndexes();
+}
 
 /** A balance: user:<id>, commission, hold:payout (money on its way out), external:mpesa. */
 const moneyAccountSchema = new mongoose.Schema(
@@ -88,7 +98,13 @@ const ledgerHeadSchema = new mongoose.Schema({ _id: String, seq: { type: Number,
  */
 const moneyTxnSchema = new mongoose.Schema(
   {
-    kind: { type: String, enum: ['topup', 'send', 'withdrawal', 'commission_withdrawal'], required: true },
+    // contribution: into a group item (from the wallet, or straight from M-Pesa)
+    // group_withdrawal: from a group item to an M-Pesa number; group_send: to a member's wallet
+    // group_refund: an item's money back to a contributor's wallet (termination)
+    kind: { type: String, enum: ['topup', 'send', 'withdrawal', 'commission_withdrawal', 'contribution', 'group_withdrawal', 'group_send', 'group_refund'], required: true },
+    group: { type: ObjectId, ref: 'Conversation' },
+    item: { type: ObjectId, ref: 'GroupItem' },
+    source: { type: String, enum: ['wallet', 'mpesa'], default: undefined },
     status: { type: String, enum: ['pending', 'processing', 'completed', 'failed', 'review'], required: true, index: true },
     user: { type: ObjectId, ref: 'User', required: true }, // who started it (the admin, for commission)
     toUser: { type: ObjectId, ref: 'User' }, // sends

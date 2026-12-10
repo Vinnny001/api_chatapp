@@ -11,6 +11,7 @@ import { AdminLog } from '../models/AdminLog.js';
 import { isAdminEmail } from '../admin.js';
 import { logAction, sendNotice, tellAdmins } from '../staff.js';
 import moneyAdmin, { walletSummary } from '../money/admin.js';
+import groupsAdmin from '../groups/admin.js';
 
 // The admin page: numbers, accounts, reports and what the admins did. It shows who uses the
 // app and what was reported, never anyone's private chats (only the messages attached to a
@@ -488,6 +489,7 @@ router.patch(
 // ------------------------------------------------------------------ money (wallets, commission)
 
 router.use('/money', moneyAdmin);
+router.use('/groups', groupsAdmin); // group payments: verifications, requests, disputes
 
 // ------------------------------------------------------------------ activity log
 

@@ -9,7 +9,7 @@ import { logAction } from '../staff.js';
 import { ACCOUNTS, balanceOf, verifyLedger } from './ledger.js';
 import { MoneyAccount, MoneySettings, MoneyTxn, MpesaBalance, Wallet } from './models.js';
 import { MpesaServiceError, requestBalance, requestStatus, serviceHealth } from './mpesa.js';
-import { forgetSettings, resolvePayout, settings, withdrawCommission } from './service.js';
+import { PAYOUT_KINDS, forgetSettings, resolvePayout, settings, withdrawCommission } from './service.js';
 
 // Admin page → Money (mounted under /api/admin/money, behind the admins-only check): what's held,
 // ChatApp's commission and withdrawing it, every transaction, fees and limits, the ledger check
@@ -104,7 +104,7 @@ router.get(
   '/transactions',
   handle(async (req, res) => {
     const filter = {};
-    if (['topup', 'send', 'withdrawal', 'commission_withdrawal'].includes(req.query.kind)) filter.kind = req.query.kind;
+    if (['topup', 'send', 'withdrawal', 'commission_withdrawal', 'contribution', 'group_withdrawal', 'group_send', 'group_refund'].includes(req.query.kind)) filter.kind = req.query.kind;
     if (['pending', 'processing', 'completed', 'failed', 'review'].includes(req.query.status)) filter.status = req.query.status;
     if (req.query.flag === 'name') filter.nameMismatch = true;
     if (req.query.user && mongoose.isValidObjectId(req.query.user)) filter.$or = [{ user: req.query.user }, { toUser: req.query.user }];
@@ -198,7 +198,7 @@ router.post(
   handle(async (req, res) => {
     const id = objectId.parse(req.params.id);
     const t = await MoneyTxn.findById(id);
-    if (!t || !['withdrawal', 'commission_withdrawal'].includes(t.kind)) throw new HttpError(404, 'Payout not found');
+    if (!t || !PAYOUT_KINDS.includes(t.kind)) throw new HttpError(404, 'Payout not found');
     try {
       await requestStatus(String(t._id));
     } catch (e) {

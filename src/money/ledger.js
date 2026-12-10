@@ -13,6 +13,7 @@ export const ACCOUNTS = {
   commission: 'commission',
   hold: 'hold:payout',
   mpesa: 'external:mpesa',
+  item: (id) => `item:${id}`, // a group contribution item (the group pot is the sum of its items)
 };
 const canGoNegative = (account) => account.startsWith('external:');
 

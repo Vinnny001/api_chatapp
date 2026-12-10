@@ -20,6 +20,7 @@ import messageRoutes from './routes/messages.js';
 import iceRoutes, { turnProvider } from './routes/iceServers.js';
 import uploadRoutes, { serveStoredFile, serveUploads } from './routes/uploads.js';
 import walletRoutes, { legalRouter, mpesaInternalRouter } from './routes/wallet.js';
+import groupFinanceRoutes from './routes/groupFinance.js';
 
 export function createApp() {
   console.log(
@@ -58,6 +59,7 @@ export function createApp() {
   app.use('/api/links', requireAuth, linkRoutes);
   app.use('/api/calls', requireAuth, iceRoutes);
   app.use('/api/wallet', requireAuth, walletRoutes);
+  app.use('/api/group-finance', requireAuth, groupFinanceRoutes);
   app.use('/api/legal', legalRouter); // (public: read before signing up for payments)
   app.use('/api/internal', mpesaInternalRouter); // the M-Pesa server (shared secret)
 

@@ -49,7 +49,10 @@ const messageSchema = new mongoose.Schema(
     payment: {
       type: {
         _id: false,
-        kind: { type: String, enum: ['send'] },
+        kind: { type: String, enum: ['send', 'group'] }, // group: a group finance card (votes, items, withdrawals…)
+        event: String, // group cards: what happened (finance_requested, contribution, withdrawal_done…)
+        text: { type: String, maxlength: 400 }, // group cards: the card's words, the same for every member
+        item: String, // group cards: the contribution item it's about
         amount: Number, // KES, whole shillings
         currency: { type: String, default: 'KES' },
         from: { type: ObjectId, ref: 'User' },
