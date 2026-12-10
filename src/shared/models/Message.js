@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 
 const { ObjectId } = mongoose.Schema.Types;
 
-export const MESSAGE_TYPES = ['text', 'image', 'video', 'audio', 'voice', 'file', 'system', 'call', 'poll'];
+export const MESSAGE_TYPES = ['text', 'image', 'video', 'audio', 'voice', 'file', 'system', 'call', 'poll', 'payment'];
 
 // Same as WhatsApp: long messages are fine; the app collapses them behind "Read more".
 export const MAX_TEXT_LENGTH = 65536;
@@ -40,6 +40,22 @@ const messageSchema = new mongoose.Schema(
         // Group calls: who took part (everyone else in the group missed it).
         group: { type: Boolean, default: undefined },
         participants: { type: [ObjectId], default: undefined },
+      },
+      default: undefined,
+    },
+    // A payment record (type 'payment'): made by the server, never by a client, and not end-to-end
+    // encrypted (financial records must stay readable to resolve disputes). Can't be edited or
+    // deleted for everyone.
+    payment: {
+      type: {
+        _id: false,
+        kind: { type: String, enum: ['send'] },
+        amount: Number, // KES, whole shillings
+        currency: { type: String, default: 'KES' },
+        from: { type: ObjectId, ref: 'User' },
+        to: { type: ObjectId, ref: 'User' },
+        note: { type: String, maxlength: 140 },
+        txn: String, // the money transaction id
       },
       default: undefined,
     },

@@ -1,0 +1,147 @@
+import mongoose from 'mongoose';
+
+const { ObjectId } = mongoose.Schema.Types;
+
+/**
+ * A person's ChatApp wallet. A new account has none (chat only); it's made when they opt in,
+ * with their consents, identity, transaction PIN and withdrawal number (WAL-01..10).
+ */
+const walletSchema = new mongoose.Schema(
+  {
+    user: { type: ObjectId, ref: 'User', required: true, unique: true },
+    status: { type: String, enum: ['active', 'closed'], default: 'active' },
+    fullName: { type: String, required: true, maxlength: 80 }, // as on the ID (and on M-Pesa)
+    idType: { type: String, enum: ['national_id', 'passport'], required: true },
+    // The ID number itself isn't kept readable: a keyed hash (one wallet per ID) and its end.
+    idHash: { type: String, required: true, unique: true },
+    idLast: { type: String, required: true },
+    dateOfBirth: { type: Date, required: true },
+    phone: { type: String, required: true }, // the account's number at opt-in (+2547…)
+    // Every document accepted: which version, when, from where (WAL-07, PRV-06).
+    consents: [
+      {
+        _id: false,
+        type: { type: String, required: true }, // tos | agreement | privacy | identity_check | data_processing
+        version: { type: String, required: true },
+        acceptedAt: { type: Date, required: true },
+        ip: String,
+        device: String,
+      },
+    ],
+    pinHash: { type: String, required: true, select: false },
+    pinFails: { type: Number, default: 0 },
+    pinLockedUntil: { type: Date, default: undefined },
+    // Where withdrawals go (own number only). It counts as confirmed once a top-up has come from
+    // it (the owner typed their M-Pesa PIN on that phone). A changed number waits 24 hours.
+    destination: {
+      _id: false,
+      phone: String,
+      setAt: Date,
+      holdUntil: Date,
+    },
+    verifiedPhones: { type: [String], default: [] },
+    closedAt: Date,
+  },
+  { timestamps: true }
+);
+
+/** A balance: user:<id>, commission, hold:payout (money on its way out), external:mpesa. */
+const moneyAccountSchema = new mongoose.Schema(
+  {
+    _id: { type: String },
+    balance: { type: Number, default: 0 }, // KES, whole shillings
+  },
+  { timestamps: true }
+);
+
+/**
+ * The ledger (LED-01, LED-02): append only. Each entry moves an amount from one account to
+ * another; every entry carries the previous entry's hash and its own, so editing or removing
+ * anything breaks the chain (POST /admin/money/verify checks it).
+ */
+const ledgerEntrySchema = new mongoose.Schema(
+  {
+    seq: { type: Number, required: true, unique: true },
+    txn: { type: String, required: true, index: true }, // the money transaction it belongs to
+    type: { type: String, required: true }, // topup | send | withdrawal_hold | payout | commission | refund | commission_withdrawal_hold
+    from: { type: String, required: true },
+    to: { type: String, required: true },
+    amount: { type: Number, required: true, min: 1 },
+    actor: { type: ObjectId, ref: 'User' },
+    ref: String, // M-Pesa receipt, when there is one
+    prevHash: { type: String, required: true },
+    hash: { type: String, required: true },
+    at: { type: Date, required: true },
+  },
+  { versionKey: false }
+);
+ledgerEntrySchema.index({ from: 1, seq: 1 });
+ledgerEntrySchema.index({ to: 1, seq: 1 });
+
+const ledgerHeadSchema = new mongoose.Schema({ _id: String, seq: { type: Number, default: 0 }, hash: { type: String, default: 'GENESIS' } }, { versionKey: false });
+
+/**
+ * One money movement as people see it: a top-up, a send, a withdrawal or a commission
+ * withdrawal, with its state:
+ *   pending (waiting for M-Pesa) → completed | failed
+ *   processing (payout under way) → completed | failed | review (unknown: an admin checks)
+ */
+const moneyTxnSchema = new mongoose.Schema(
+  {
+    kind: { type: String, enum: ['topup', 'send', 'withdrawal', 'commission_withdrawal'], required: true },
+    status: { type: String, enum: ['pending', 'processing', 'completed', 'failed', 'review'], required: true, index: true },
+    user: { type: ObjectId, ref: 'User', required: true }, // who started it (the admin, for commission)
+    toUser: { type: ObjectId, ref: 'User' }, // sends
+    amount: { type: Number, required: true }, // what's paid / received (KES)
+    fee: { type: Number, default: 0 }, // commission on withdrawals
+    phone: String, // M-Pesa number
+    note: { type: String, maxlength: 140 },
+    conversation: { type: ObjectId, ref: 'Conversation' },
+    message: { type: ObjectId, ref: 'Message' },
+    idempotencyKey: String,
+    // M-Pesa
+    dispatched: { type: Boolean, default: undefined }, // payout handed to the M-Pesa server
+    dispatchAttempts: { type: Number, default: undefined },
+    receipt: String,
+    receiverName: String,
+    nameMismatch: { type: Boolean, default: undefined }, // M-Pesa's name doesn't match the wallet's
+    resultDesc: String,
+    statusCheck: { type: { _id: false, at: Date, status: String, desc: String }, default: undefined },
+    reviewReason: String,
+    resolution: { type: { _id: false, outcome: String, note: String, by: ObjectId, at: Date }, default: undefined },
+    completedAt: Date,
+  },
+  { timestamps: true }
+);
+moneyTxnSchema.index({ user: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
+moneyTxnSchema.index({ user: 1, createdAt: -1 });
+moneyTxnSchema.index({ toUser: 1, createdAt: -1 });
+moneyTxnSchema.index({ kind: 1, createdAt: -1 });
+
+/** Fees and limits, set on the admin page (one document). */
+const moneySettingsSchema = new mongoose.Schema(
+  {
+    _id: { type: String, default: 'main' },
+    feeRate: { type: Number, default: 0.015 }, // 1.5% of a withdrawal
+    feeMin: { type: Number, default: 10 }, // at least KES 10
+    feeFreeBelow: { type: Number, default: 100 }, // withdrawals below KES 100 are free
+    topupMax: { type: Number, default: 70_000 },
+    sendMax: { type: Number, default: 70_000 }, // per transaction (WAL-11)
+    sendDailyMax: { type: Number, default: 250_000 }, // per day
+    withdrawMax: { type: Number, default: 70_000 },
+    withdrawDailyMax: { type: Number, default: 250_000 },
+    updatedBy: ObjectId,
+  },
+  { timestamps: true }
+);
+
+/** The last balance M-Pesa reported for the paybill (reconciliation, LED-04). */
+const mpesaBalanceSchema = new mongoose.Schema({ balances: mongoose.Schema.Types.Mixed, requestedBy: ObjectId, status: String, desc: String, ref: String }, { timestamps: true });
+
+export const Wallet = mongoose.models.Wallet || mongoose.model('Wallet', walletSchema);
+export const MoneyAccount = mongoose.models.MoneyAccount || mongoose.model('MoneyAccount', moneyAccountSchema);
+export const LedgerEntry = mongoose.models.LedgerEntry || mongoose.model('LedgerEntry', ledgerEntrySchema);
+export const LedgerHead = mongoose.models.LedgerHead || mongoose.model('LedgerHead', ledgerHeadSchema);
+export const MoneyTxn = mongoose.models.MoneyTxn || mongoose.model('MoneyTxn', moneyTxnSchema);
+export const MoneySettings = mongoose.models.MoneySettings || mongoose.model('MoneySettings', moneySettingsSchema);
+export const MpesaBalance = mongoose.models.MpesaBalance || mongoose.model('MpesaBalance', mpesaBalanceSchema);

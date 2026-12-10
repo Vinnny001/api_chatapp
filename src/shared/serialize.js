@@ -97,6 +97,7 @@ export function serializeMessage(m, viewerId) {
           ...(m.call.group && { group: true, participants: (m.call.participants || []).map(idOf) }),
         }
       : null,
+    ...(m.payment?.amount && { payment: { kind: m.payment.kind, amount: m.payment.amount, currency: m.payment.currency || 'KES', from: idOf(m.payment.from), to: idOf(m.payment.to), note: m.payment.note || '', txn: m.payment.txn } }),
     reactions: (m.reactions || []).map((r) => ({ user: idOf(r.user), emoji: r.emoji })),
     mentions: (m.mentions || []).map(idOf),
     ...(m.e2ee?.ciphertext && !deleted && { e2ee: { ciphertext: m.e2ee.ciphertext, epoch: m.e2ee.epoch, device: idOf(m.e2ee.device) } }),
@@ -127,6 +128,7 @@ export function messagePreview(message) {
   if (message.type === 'text' || message.type === 'system') return plainMentions(message.text || '');
   if (message.type === 'file') return `📄 ${message.media?.name || 'Document'}`;
   if (message.type === 'call') return message.call?.kind === 'video' ? '📹 Video call' : '📞 Voice call';
+  if (message.type === 'payment') return `💸 KES ${Number(message.payment?.amount || 0).toLocaleString('en-KE')}${message.payment?.note ? ` · ${message.payment.note}` : ''}`;
   if (message.type === 'poll') return `📊 ${message.poll?.question || 'Poll'}`;
   if (message.viewOnce) return message.type === 'video' ? '🎥 Video (view once)' : '📷 Photo (view once)';
   const label = MEDIA_LABELS[message.type] || 'Message';

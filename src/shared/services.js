@@ -75,6 +75,7 @@ export async function createMessage({
   countsAsUnread = true, // false for call log entries the recipient already saw (answered/declined)
   hiddenFrom = [], // people who must never see it (they blocked the sender)
   uploading = false, // a photo/video/file keeping its place in the chat while it uploads
+  payment, // server-made payment record (type 'payment')
 }) {
   // @mentions: only members of this group, never the sender.
   const members = new Set(conversation.participants.map((p) => idOf(p.user)));
@@ -98,6 +99,7 @@ export async function createMessage({
       replyTo,
       forwarded,
       call,
+      ...(type === 'payment' && payment && { payment }),
       ...(viewOnce && (type === 'image' || type === 'video' || (e2ee && media?.url)) && { viewOnce: true, openedBy: [] }),
       // Encrypted poll: votes are counted by option number; what the options say is encrypted.
       ...(e2ee &&

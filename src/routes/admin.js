@@ -10,6 +10,7 @@ import { SupportTicket } from '../models/SupportTicket.js';
 import { AdminLog } from '../models/AdminLog.js';
 import { isAdminEmail } from '../admin.js';
 import { logAction, sendNotice, tellAdmins } from '../staff.js';
+import moneyAdmin, { walletSummary } from '../money/admin.js';
 
 // The admin page: numbers, accounts, reports and what the admins did. It shows who uses the
 // app and what was reported, never anyone's private chats (only the messages attached to a
@@ -257,6 +258,7 @@ router.get(
         blockedBy,
         blocks: u.blocked?.length || 0,
         supportRequests: tickets,
+        wallet: await walletSummary(u._id),
         devices: devices.map((d) => ({ name: d.name || 'Device', platform: d.platform || null, lastActiveAt: d.lastActiveAt || d.createdAt, signedOut: !!d.signedOutAt })),
         reportsAbout: about.map(reportBrief),
         reportsBy: by.map(reportBrief),
@@ -482,6 +484,10 @@ router.patch(
     res.json({ ok: true });
   })
 );
+
+// ------------------------------------------------------------------ money (wallets, commission)
+
+router.use('/money', moneyAdmin);
 
 // ------------------------------------------------------------------ activity log
 

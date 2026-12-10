@@ -1,0 +1,582 @@
+import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import mongoose from 'mongoose';
+import { Conversation, User, blockStatus, config, createMessage, pushNewMessage } from '#shared';
+import { broadcastConversation, broadcastMessage, emitToUser } from '../realtime.js';
+import { HttpError } from '../middleware/errors.js';
+import { normalizePhone } from '../phone.js';
+import { ACCOUNTS, InsufficientFunds, balanceOf, inTransaction, post } from './ledger.js';
+import { CONSENT_TYPES, versionOf } from './legal.js';
+import { MoneySettings, MoneyTxn, MpesaBalance, Wallet } from './models.js';
+import { MpesaServiceError, requestPayout, requestStk } from './mpesa.js';
+
+// The server owns the money: every amount, limit, fee, PIN and permission is decided here.
+// Sending to another ChatApp user is free; ChatApp's commission is taken only when money leaves
+// ChatApp (a withdrawal to M-Pesa).
+
+const HOUR = 3600_000;
+const PIN_ATTEMPTS = 5;
+const PIN_LOCK_MS = 30 * 60_000;
+const DESTINATION_HOLD_MS = 24 * HOUR; // WAL-10
+const TOPUP_MIN = 10;
+const WITHDRAW_MIN = 10; // M-Pesa's smallest B2C payout
+export const WALLET_UPDATE = 'wallet:update';
+
+// ---------------------------------------------------------------- settings and fees
+
+let cached = null;
+export async function settings() {
+  if (cached && cached.at > Date.now() - 30_000) return cached.value;
+  const s = (await MoneySettings.findById('main').lean()) || (await MoneySettings.create({ _id: 'main' })).toObject();
+  cached = { at: Date.now(), value: s };
+  return s;
+}
+export const forgetSettings = () => (cached = null);
+
+/** ChatApp's commission on a withdrawal of `amount`: free below KES 100, else 1.5%, at least KES 10. */
+export function withdrawalFee(amount, s) {
+  if (amount < s.feeFreeBelow) return 0;
+  return Math.max(s.feeMin, Math.ceil(amount * s.feeRate));
+}
+
+/** The most that can be withdrawn from `balance` with its fee on top. */
+export function maxWithdrawal(balance, s) {
+  const cap = Math.min(balance, s.withdrawMax);
+  // Free amounts (below feeFreeBelow), and paid ones, where amount + fee only grows with the
+  // amount, so the largest that fits is found by halving.
+  const free = Math.min(cap, s.feeFreeBelow - 1);
+  let best = free >= WITHDRAW_MIN ? free : 0;
+  let lo = Math.max(WITHDRAW_MIN, s.feeFreeBelow);
+  let hi = cap;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (mid + withdrawalFee(mid, s) <= balance) {
+      best = Math.max(best, mid);
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------- helpers
+
+const kenyan = (phone) => {
+  const p = normalizePhone(phone);
+  return p && /^\+254[17]\d{8}$/.test(p) ? p : null;
+};
+const startOfDayNairobi = () => {
+  const eat = new Date(Date.now() + 3 * HOUR);
+  eat.setUTCHours(0, 0, 0, 0);
+  return new Date(eat.getTime() - 3 * HOUR);
+};
+const idHash = (type, number) => crypto.createHmac('sha256', config.jwtSecret).update(`${type}:${number}`).digest('hex');
+const tell = (userId, extra = {}) => balanceOf(ACCOUNTS.user(userId)).then((balance) => emitToUser(userId, WALLET_UPDATE, { balance, ...extra }));
+const money = (n) => `KES ${Number(n).toLocaleString('en-KE')}`;
+
+/** 6 digits, not all the same, not a straight run (123456, 654321). */
+export function pinProblem(pin) {
+  if (!/^\d{6}$/.test(String(pin || ''))) return 'The PIN must be 6 digits';
+  const d = [...pin].map(Number);
+  if (d.every((x) => x === d[0])) return 'Don’t use the same digit six times';
+  const step = d[1] - d[0];
+  if (Math.abs(step) === 1 && d.every((x, i) => i === 0 || x - d[i - 1] === step)) return 'Don’t use a run of digits like 123456';
+  return null;
+}
+
+export async function walletOf(userId, { withPin = false } = {}) {
+  const q = Wallet.findOne({ user: userId, status: 'active' });
+  return withPin ? q.select('+pinHash') : q;
+}
+
+async function requireWallet(userId, opts) {
+  const w = await walletOf(userId, opts);
+  if (!w) throw new HttpError(403, 'Turn on payments first', undefined, 'not_opted_in');
+  return w;
+}
+
+/** Checks the transaction PIN; 5 wrong tries lock money actions for 30 minutes. */
+async function checkPin(wallet, pin) {
+  if (wallet.pinLockedUntil && wallet.pinLockedUntil > new Date()) {
+    const mins = Math.ceil((wallet.pinLockedUntil - Date.now()) / 60_000);
+    throw new HttpError(423, `Too many wrong PINs. Try again in ${mins} minute${mins === 1 ? '' : 's'}.`);
+  }
+  if (await bcrypt.compare(String(pin || ''), wallet.pinHash)) {
+    if (wallet.pinFails) await Wallet.updateOne({ _id: wallet._id }, { $set: { pinFails: 0 }, $unset: { pinLockedUntil: 1 } });
+    return;
+  }
+  const fails = (wallet.pinFails || 0) + 1;
+  const lock = fails >= PIN_ATTEMPTS;
+  await Wallet.updateOne({ _id: wallet._id }, lock ? { $set: { pinFails: 0, pinLockedUntil: new Date(Date.now() + PIN_LOCK_MS) } } : { $set: { pinFails: fails } });
+  throw new HttpError(403, lock ? 'Too many wrong PINs. Money actions are locked for 30 minutes.' : `Wrong PIN. ${PIN_ATTEMPTS - fails} attempt${PIN_ATTEMPTS - fails === 1 ? '' : 's'} left.`, undefined, 'wrong_pin');
+}
+
+/** Runs once per idempotency key per person: a retry returns the first result (MNY-10). */
+async function once(userId, key, kind) {
+  if (!key) return null;
+  return MoneyTxn.findOne({ user: userId, idempotencyKey: String(key).slice(0, 80), kind });
+}
+
+// ---------------------------------------------------------------- views
+
+export function txnView(t, viewerId, names = new Map()) {
+  const mine = String(t.user) === String(viewerId);
+  const incoming = t.kind === 'send' && !mine;
+  return {
+    id: String(t._id),
+    kind: t.kind,
+    direction: t.kind === 'topup' || incoming ? 'in' : 'out',
+    status: t.status,
+    amount: t.amount,
+    fee: t.fee || 0,
+    total: t.amount + (mine ? t.fee || 0 : 0),
+    phone: t.phone || null,
+    note: t.note || '',
+    counterparty: t.kind === 'send' ? { id: String(incoming ? t.user : t.toUser), name: names.get(String(incoming ? t.user : t.toUser)) || null } : null,
+    conversationId: t.conversation ? String(t.conversation) : null,
+    receipt: t.receipt || null,
+    resultDesc: t.status === 'failed' ? t.resultDesc || null : null,
+    createdAt: t.createdAt,
+    completedAt: t.completedAt || null,
+  };
+}
+
+/** What the app needs: is payments on, the balance, the withdrawal number, fees and limits. */
+export async function walletView(userId) {
+  const [w, s] = await Promise.all([walletOf(userId), settings()]);
+  const fees = { freeBelow: s.feeFreeBelow, rate: s.feeRate, min: s.feeMin };
+  const limits = { topupMin: TOPUP_MIN, topupMax: s.topupMax, sendMax: s.sendMax, sendDailyMax: s.sendDailyMax, withdrawMin: WITHDRAW_MIN, withdrawMax: s.withdrawMax, withdrawDailyMax: s.withdrawDailyMax };
+  if (!w) {
+    const user = await User.findById(userId, 'phone').lean();
+    return { optedIn: false, phone: user?.phone || null, phoneEligible: !!kenyan(user?.phone), fees, limits };
+  }
+  const balance = await balanceOf(ACCOUNTS.user(userId));
+  const d = w.destination || {};
+  return {
+    optedIn: true,
+    fullName: w.fullName,
+    phone: w.phone,
+    balance,
+    maxWithdrawal: maxWithdrawal(balance, s),
+    destination: d.phone
+      ? { phone: d.phone, confirmed: w.verifiedPhones.includes(d.phone), holdUntil: d.holdUntil && d.holdUntil > new Date() ? d.holdUntil : null }
+      : null,
+    pinLockedUntil: w.pinLockedUntil && w.pinLockedUntil > new Date() ? w.pinLockedUntil : null,
+    consents: w.consents.map((c) => ({ type: c.type, version: c.version, acceptedAt: c.acceptedAt })),
+    fees,
+    limits,
+  };
+}
+
+// ---------------------------------------------------------------- opt-in
+
+/** Turns payments on (WAL-01..09): consents, identity, PIN and the withdrawal number. */
+export async function optIn(userId, b, { ip, device }) {
+  if (await walletOf(userId)) throw new HttpError(409, 'Payments are already on');
+  const user = await User.findById(userId, 'phone').lean();
+  const phone = kenyan(user?.phone);
+  if (!phone) throw new HttpError(400, 'Payments need a Kenyan (Safaricom) phone number on your account');
+
+  const fullName = String(b.fullName || '').trim().replace(/\s+/g, ' ');
+  if (fullName.length < 2 || fullName.length > 80 || !/^[\p{L}][\p{L} .'-]*$/u.test(fullName)) throw new HttpError(400, 'Enter your full name as on your ID');
+  if (fullName.split(' ').length < 2) throw new HttpError(400, 'Enter at least two names, as on your ID');
+  const idType = b.idType === 'passport' ? 'passport' : 'national_id';
+  const idNumber = String(b.idNumber || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (idType === 'national_id' ? !/^\d{7,9}$/.test(idNumber) : !/^[A-Z0-9]{6,12}$/.test(idNumber)) {
+    throw new HttpError(400, idType === 'national_id' ? 'A Kenyan ID number has 7 to 9 digits' : 'A passport number has 6 to 12 letters or digits');
+  }
+  const dob = new Date(b.dateOfBirth);
+  if (Number.isNaN(+dob)) throw new HttpError(400, 'Enter your date of birth');
+  const eighteen = new Date(dob);
+  eighteen.setFullYear(eighteen.getFullYear() + 18);
+  if (eighteen > new Date()) throw new HttpError(400, 'You must be 18 or over to use payments');
+  if (dob.getFullYear() < 1900) throw new HttpError(400, 'Check your date of birth');
+
+  const accepted = b.consents || {};
+  const missing = CONSENT_TYPES.filter((t) => accepted[t] !== true);
+  if (missing.length) throw new HttpError(400, 'Tick every box to continue');
+  for (const t of ['tos', 'agreement', 'privacy']) {
+    if (b.versions?.[t] && b.versions[t] !== versionOf(t)) throw new HttpError(409, 'A document was updated. Read the new version and accept again.');
+  }
+  const problem = pinProblem(b.pin);
+  if (problem) throw new HttpError(400, problem);
+  if (b.pin !== b.pinConfirm) throw new HttpError(400, 'The two PINs don’t match');
+
+  const at = new Date();
+  try {
+    await Wallet.create({
+      user: userId,
+      fullName,
+      idType,
+      idHash: idHash(idType, idNumber),
+      idLast: idNumber.slice(-3),
+      dateOfBirth: dob,
+      phone,
+      consents: CONSENT_TYPES.map((type) => ({ type, version: versionOf(type), acceptedAt: at, ip, device: String(device || '').slice(0, 200) })),
+      pinHash: await bcrypt.hash(b.pin, 10),
+      ...(b.destination === 'own' && { destination: { phone, setAt: at } }),
+    });
+  } catch (e) {
+    if (e.code === 11000 && /idHash/.test(e.message)) throw new HttpError(409, 'This ID number already has a ChatApp wallet');
+    if (e.code === 11000) throw new HttpError(409, 'Payments are already on');
+    throw e;
+  }
+  return walletView(userId);
+}
+
+export async function changePin(userId, { currentPin, pin, pinConfirm }) {
+  const w = await requireWallet(userId, { withPin: true });
+  await checkPin(w, currentPin);
+  const problem = pinProblem(pin);
+  if (problem) throw new HttpError(400, problem);
+  if (pin !== pinConfirm) throw new HttpError(400, 'The two PINs don’t match');
+  await Wallet.updateOne({ _id: w._id }, { $set: { pinHash: await bcrypt.hash(pin, 10) } });
+}
+
+/** Sets or changes the withdrawal number (own number only). A change waits 24 hours (WAL-10). */
+export async function setDestination(userId, { phone, pin }) {
+  const w = await requireWallet(userId, { withPin: true });
+  await checkPin(w, pin);
+  const p = kenyan(phone);
+  if (!p) throw new HttpError(400, 'Enter a Safaricom number');
+  if (w.destination?.phone === p) return walletView(userId);
+  const first = !w.destination?.phone && p === w.phone; // choosing your own number the first time
+  await Wallet.updateOne({ _id: w._id }, { $set: { destination: { phone: p, setAt: new Date(), ...(!first && { holdUntil: new Date(Date.now() + DESTINATION_HOLD_MS) }) } } });
+  return walletView(userId);
+}
+
+// ---------------------------------------------------------------- top-up
+
+/** Top-up by M-Pesa: an STK push to the phone; the wallet is credited when M-Pesa confirms. */
+export async function topUp(userId, { amount, phone, key }) {
+  const w = await requireWallet(userId);
+  const s = await settings();
+  const amt = Number(amount);
+  if (!Number.isInteger(amt) || amt < TOPUP_MIN || amt > s.topupMax) throw new HttpError(400, `Top up between ${money(TOPUP_MIN)} and ${money(s.topupMax)}`);
+  const p = kenyan(phone || w.phone);
+  if (!p) throw new HttpError(400, 'Enter a Safaricom number');
+  const again = await once(userId, key, 'topup');
+  if (again) return { txn: txnView(again, userId) };
+  // One prompt at a time per person (a second one would confuse the phone).
+  if (await MoneyTxn.exists({ user: userId, kind: 'topup', status: 'pending', createdAt: { $gte: new Date(Date.now() - 2 * 60_000) } })) {
+    throw new HttpError(429, 'Finish the M-Pesa prompt on your phone first (or wait 2 minutes)');
+  }
+  const t = await MoneyTxn.create({ kind: 'topup', status: 'pending', user: userId, amount: amt, phone: p, idempotencyKey: key ? String(key).slice(0, 80) : undefined });
+  try {
+    const r = await requestStk({ ref: String(t._id), phone: p, amount: amt });
+    return { txn: txnView(t, userId), message: r.customerMessage || 'Check your phone and enter your M-Pesa PIN' };
+  } catch (e) {
+    await MoneyTxn.updateOne({ _id: t._id, status: 'pending' }, { $set: { status: 'failed', resultDesc: e.message } });
+    throw new HttpError(e.status === 400 ? 400 : 502, e.status === 400 ? e.message : `M-Pesa didn’t accept the request: ${e.message}`);
+  }
+}
+
+// ---------------------------------------------------------------- recipients and sends
+
+/** Who you're about to pay (WAL-04, WAL-11: the name is confirmed before paying). */
+export async function recipient(userId, otherId) {
+  if (!mongoose.isValidObjectId(otherId)) throw new HttpError(400, 'Invalid user');
+  if (String(otherId) === String(userId)) throw new HttpError(400, 'You can’t send money to yourself');
+  const [other, w] = await Promise.all([User.findById(otherId, 'phone username').lean(), walletOf(otherId)]);
+  if (!other) throw new HttpError(404, 'User not found');
+  if (!w) return { optedIn: false };
+  return { optedIn: true, name: w.fullName, phone: `${w.phone.slice(0, 6)}•••${w.phone.slice(-3)}` };
+}
+
+async function directChat(a, b) {
+  const directKey = [String(a), String(b)].sort().join(':');
+  let conv = await Conversation.findOne({ directKey });
+  if (!conv) {
+    try {
+      conv = await Conversation.create({ type: 'direct', directKey, createdBy: a, participants: [{ user: a }, { user: b }] });
+      await broadcastConversation(conv._id, { join: [a, b] });
+    } catch (e) {
+      if (e.code !== 11000) throw e;
+      conv = await Conversation.findOne({ directKey });
+    }
+  }
+  return conv;
+}
+
+/** Sends money to another ChatApp user: free, instant, recorded in your chat with them. */
+export async function send(userId, { to, amount, note, pin, key }) {
+  const w = await requireWallet(userId, { withPin: true });
+  const s = await settings();
+  const amt = Number(amount);
+  if (!Number.isInteger(amt) || amt < 1 || amt > s.sendMax) throw new HttpError(400, `Send between KES 1 and ${money(s.sendMax)} at a time`);
+  const again = await once(userId, key, 'send');
+  if (again) return { txn: txnView(again, userId) };
+  const target = await recipient(userId, to);
+  if (!target.optedIn) throw new HttpError(409, 'This person hasn’t turned on payments yet', undefined, 'recipient_not_opted_in');
+  const conv = await directChat(userId, to);
+  const blocks = await blockStatus(conv, userId);
+  if (blocks.iBlocked || blocks.blockedMe) throw new HttpError(403, 'You can’t send money to this person');
+  await checkPin(w, pin);
+  const sentToday = await MoneyTxn.aggregate([
+    { $match: { user: new mongoose.Types.ObjectId(String(userId)), kind: 'send', status: 'completed', createdAt: { $gte: startOfDayNairobi() } } },
+    { $group: { _id: null, n: { $sum: '$amount' } } },
+  ]);
+  if ((sentToday[0]?.n || 0) + amt > s.sendDailyMax) throw new HttpError(400, `That’s over your daily limit of ${money(s.sendDailyMax)}`);
+
+  const cleanNote = String(note || '').trim().slice(0, 140) || undefined;
+  let t;
+  try {
+    await inTransaction(async (session) => {
+      [t] = await MoneyTxn.create(
+        [{ kind: 'send', status: 'completed', user: userId, toUser: to, amount: amt, note: cleanNote, conversation: conv._id, idempotencyKey: key ? String(key).slice(0, 80) : undefined, completedAt: new Date() }],
+        { session }
+      );
+      await post(session, { txn: t._id, type: 'send', actor: userId, lines: [{ from: ACCOUNTS.user(userId), to: ACCOUNTS.user(to), amount: amt }] });
+    });
+  } catch (e) {
+    if (e.code === 11000 && key) return { txn: txnView(await once(userId, key, 'send'), userId) };
+    if (e instanceof InsufficientFunds) throw new HttpError(400, 'Not enough money in your wallet. Top up first.');
+    throw e;
+  }
+  // The record in the chat (server-made, not end-to-end encrypted: PRV-02/03).
+  const { message } = await createMessage({ conversation: conv, senderId: userId, type: 'payment', payment: { kind: 'send', amount: amt, currency: 'KES', from: userId, to, note: cleanNote, txn: String(t._id) } });
+  await MoneyTxn.updateOne({ _id: t._id }, { $set: { message: message._id } });
+  broadcastMessage(message, conv);
+  pushNewMessage(message, conv);
+  tell(userId);
+  tell(to, { received: { amount: amt, from: String(userId) } });
+  return { txn: txnView(t, userId), conversationId: String(conv._id), messageId: String(message._id) };
+}
+
+// ---------------------------------------------------------------- withdrawals
+
+/** Withdraws to your confirmed M-Pesa number: amount + ChatApp's fee leave the wallet. */
+export async function withdraw(userId, { amount, pin, key }) {
+  const w = await requireWallet(userId, { withPin: true });
+  const s = await settings();
+  const amt = Number(amount);
+  if (!Number.isInteger(amt) || amt < WITHDRAW_MIN || amt > s.withdrawMax) throw new HttpError(400, `Withdraw between ${money(WITHDRAW_MIN)} and ${money(s.withdrawMax)}`);
+  const again = await once(userId, key, 'withdrawal');
+  if (again) return { txn: txnView(again, userId) };
+  const d = w.destination;
+  if (!d?.phone) throw new HttpError(409, 'Add your M-Pesa number for withdrawals first', undefined, 'no_destination');
+  if (!w.verifiedPhones.includes(d.phone)) throw new HttpError(409, `Confirm ${d.phone} first: top up once from that number`, undefined, 'destination_unconfirmed');
+  if (d.holdUntil && d.holdUntil > new Date()) throw new HttpError(409, `Your new number can receive withdrawals from ${d.holdUntil.toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })}`, undefined, 'destination_hold');
+  await checkPin(w, pin);
+  const today = await MoneyTxn.aggregate([
+    { $match: { user: new mongoose.Types.ObjectId(String(userId)), kind: 'withdrawal', status: { $in: ['processing', 'completed', 'review'] }, createdAt: { $gte: startOfDayNairobi() } } },
+    { $group: { _id: null, n: { $sum: '$amount' } } },
+  ]);
+  if ((today[0]?.n || 0) + amt > s.withdrawDailyMax) throw new HttpError(400, `That’s over your daily limit of ${money(s.withdrawDailyMax)}`);
+  if (await MoneyTxn.exists({ user: userId, kind: 'withdrawal', status: 'processing', createdAt: { $gte: new Date(Date.now() - 5 * 60_000) } })) {
+    throw new HttpError(429, 'Your last withdrawal is still on its way. Try again in a moment.');
+  }
+
+  const fee = withdrawalFee(amt, s);
+  let t;
+  try {
+    await inTransaction(async (session) => {
+      [t] = await MoneyTxn.create(
+        [{ kind: 'withdrawal', status: 'processing', user: userId, amount: amt, fee, phone: d.phone, dispatched: false, dispatchAttempts: 0, idempotencyKey: key ? String(key).slice(0, 80) : undefined }],
+        { session }
+      );
+      // Amount + fee leave the wallet now and wait in the payout hold until M-Pesa answers.
+      await post(session, { txn: t._id, type: 'withdrawal_hold', actor: userId, lines: [{ from: ACCOUNTS.user(userId), to: ACCOUNTS.hold, amount: amt + fee }] });
+    });
+  } catch (e) {
+    if (e.code === 11000 && key) return { txn: txnView(await once(userId, key, 'withdrawal'), userId) };
+    if (e instanceof InsufficientFunds) throw new HttpError(400, fee ? `Not enough money: ${money(amt)} plus the ${money(fee)} fee is ${money(amt + fee)}` : 'Not enough money in your wallet');
+    throw e;
+  }
+  tell(userId);
+  await dispatch(t);
+  return { txn: txnView(await MoneyTxn.findById(t._id), userId) };
+}
+
+/** Commission → an M-Pesa number (admin page). */
+export async function withdrawCommission(adminId, { amount, phone, key }) {
+  const amt = Number(amount);
+  if (!Number.isInteger(amt) || amt < WITHDRAW_MIN || amt > 250_000) throw new HttpError(400, `Withdraw between ${money(WITHDRAW_MIN)} and KES 250,000 at a time`);
+  const p = kenyan(phone);
+  if (!p) throw new HttpError(400, 'Enter a Safaricom number');
+  const again = await once(adminId, key, 'commission_withdrawal');
+  if (again) return again;
+  let t;
+  try {
+    await inTransaction(async (session) => {
+      [t] = await MoneyTxn.create(
+        [{ kind: 'commission_withdrawal', status: 'processing', user: adminId, amount: amt, phone: p, dispatched: false, dispatchAttempts: 0, idempotencyKey: key ? String(key).slice(0, 80) : undefined }],
+        { session }
+      );
+      await post(session, { txn: t._id, type: 'commission_withdrawal_hold', actor: adminId, lines: [{ from: ACCOUNTS.commission, to: ACCOUNTS.hold, amount: amt }] });
+    });
+  } catch (e) {
+    if (e instanceof InsufficientFunds) throw new HttpError(400, 'That’s more than the commission balance');
+    throw e;
+  }
+  await dispatch(t);
+  return MoneyTxn.findById(t._id);
+}
+
+/** Where a payout's money came from (refunds go back there). */
+const sourceOf = (t) => (t.kind === 'commission_withdrawal' ? ACCOUNTS.commission : ACCOUNTS.user(t.user));
+const heldFor = (t) => t.amount + (t.kind === 'withdrawal' ? t.fee || 0 : 0);
+
+/** Gives the money back (a refused or failed payout). Once only. */
+async function refund(t, reason, { from = ['processing', 'review'] } = {}) {
+  let done = false;
+  await inTransaction(async (session) => {
+    const r = await MoneyTxn.updateOne({ _id: t._id, status: { $in: from } }, { $set: { status: 'failed', resultDesc: reason, completedAt: new Date() } }, { session });
+    if (!r.modifiedCount) return;
+    await post(session, { txn: t._id, type: 'refund', lines: [{ from: ACCOUNTS.hold, to: sourceOf(t), amount: heldFor(t) }] });
+    done = true;
+  });
+  if (done && t.kind === 'withdrawal') tell(t.user, { failed: { amount: t.amount, reason } });
+  return done;
+}
+
+/** Pays the amount out and books the fee as ChatApp's commission. Once only. */
+async function settlePayout(t, { receipt, receiverName }, { from = ['processing', 'review'] } = {}) {
+  let done = false;
+  const wallet = t.kind === 'withdrawal' ? await Wallet.findOne({ user: t.user }, 'fullName').lean() : null;
+  await inTransaction(async (session) => {
+    const r = await MoneyTxn.updateOne(
+      { _id: t._id, status: { $in: from } },
+      { $set: { status: 'completed', receipt, receiverName, nameMismatch: wallet && receiverName ? !namesMatch(wallet.fullName, receiverName) : undefined, completedAt: new Date() } },
+      { session }
+    );
+    if (!r.modifiedCount) return;
+    const lines = [{ from: ACCOUNTS.hold, to: ACCOUNTS.mpesa, amount: t.amount, type: 'payout' }];
+    if (t.kind === 'withdrawal' && t.fee) lines.push({ from: ACCOUNTS.hold, to: ACCOUNTS.commission, amount: t.fee, type: 'commission' });
+    await post(session, { txn: t._id, type: 'payout', ref: receipt, lines });
+    done = true;
+  });
+  if (done && t.kind === 'withdrawal') tell(t.user, { paid: { amount: t.amount, receipt } });
+  return done;
+}
+
+/** "2547… - JOHN K DOE" against the wallet's "John Doe": two names in common (or all of a short one). */
+export function namesMatch(walletName, mpesaName) {
+  const words = (s) => new Set(String(s).toUpperCase().replace(/^[\d\s+]*-\s*/, '').split(/[^A-Z']+/).filter((x) => x.length > 1));
+  const a = words(walletName);
+  const b = words(mpesaName);
+  const common = [...a].filter((x) => b.has(x)).length;
+  return common >= Math.min(2, a.size);
+}
+
+/** Hands a payout to the M-Pesa server (the dispatcher retries; the same ref never pays twice). */
+async function dispatch(t) {
+  await MoneyTxn.updateOne({ _id: t._id }, { $inc: { dispatchAttempts: 1 } });
+  try {
+    await requestPayout({ ref: String(t._id), phone: t.phone, amount: t.amount, remarks: t.kind === 'commission_withdrawal' ? 'ChatApp commission' : 'ChatApp withdrawal' });
+    await MoneyTxn.updateOne({ _id: t._id }, { $set: { dispatched: true } });
+  } catch (e) {
+    if (!(e instanceof MpesaServiceError)) throw e;
+    if (e.code === 'refused') {
+      // Safaricom (or the M-Pesa server) said no: nothing was paid.
+      await refund(t, `M-Pesa refused the payout: ${e.message}`);
+    } else if (e.code === 'uncertain') {
+      await MoneyTxn.updateOne({ _id: t._id, status: 'processing' }, { $set: { status: 'review', dispatched: true, reviewReason: e.message } });
+    }
+    // unreachable / other: left for the dispatcher to try again.
+  }
+}
+
+/** Payouts not yet handed over (the M-Pesa server was away): tried again every 30 seconds. */
+export function startPayoutDispatcher() {
+  setInterval(async () => {
+    try {
+      const stuck = await MoneyTxn.find({ status: 'processing', dispatched: false }).limit(20);
+      for (const t of stuck) {
+        if ((t.dispatchAttempts || 0) >= 20) {
+          await MoneyTxn.updateOne({ _id: t._id, status: 'processing' }, { $set: { status: 'review', reviewReason: 'The M-Pesa server could not be reached' } });
+          continue;
+        }
+        await dispatch(t);
+      }
+    } catch (e) {
+      console.error('[payouts]', e.message);
+    }
+  }, 30_000);
+}
+
+// ---------------------------------------------------------------- results from M-Pesa
+
+/**
+ * A result from the M-Pesa server (POST /api/internal/mpesa). Every branch only acts on a
+ * transaction still waiting for it, so repeats change nothing.
+ */
+export async function onMpesaResult(ev) {
+  if (ev.kind === 'balance') {
+    await MpesaBalance.updateOne({ ref: ev.ref }, { $set: { status: ev.status, desc: ev.resultDesc, balances: ev.balances || null } }, { upsert: true });
+    return;
+  }
+  if (!mongoose.isValidObjectId(ev.ref)) return;
+  const t = await MoneyTxn.findById(ev.ref);
+  if (!t) return;
+
+  if (ev.kind === 'stk' && t.kind === 'topup') {
+    if (ev.status !== 'success') {
+      await MoneyTxn.updateOne({ _id: t._id, status: 'pending' }, { $set: { status: 'failed', resultDesc: ev.resultDesc || 'Not paid', completedAt: new Date() } });
+      tell(t.user, { topupFailed: { amount: t.amount, reason: ev.resultDesc } });
+      return;
+    }
+    if (Number(ev.amount) !== t.amount) {
+      await MoneyTxn.updateOne({ _id: t._id, status: 'pending' }, { $set: { status: 'review', receipt: ev.receipt, reviewReason: `Paid ${ev.amount} instead of ${t.amount}` } });
+      return;
+    }
+    let credited = false;
+    await inTransaction(async (session) => {
+      const r = await MoneyTxn.updateOne({ _id: t._id, status: 'pending' }, { $set: { status: 'completed', receipt: ev.receipt, completedAt: new Date() } }, { session });
+      if (!r.modifiedCount) return;
+      await post(session, { txn: t._id, type: 'topup', ref: ev.receipt, lines: [{ from: ACCOUNTS.mpesa, to: ACCOUNTS.user(t.user), amount: t.amount }] });
+      credited = true;
+    });
+    if (credited) {
+      // The person typed their M-Pesa PIN on this phone: it can receive their withdrawals.
+      const paidFrom = normalizePhone(ev.phone || t.phone);
+      if (paidFrom) await Wallet.updateOne({ user: t.user }, { $addToSet: { verifiedPhones: paidFrom } });
+      tell(t.user, { toppedUp: { amount: t.amount, receipt: ev.receipt } });
+    }
+    return;
+  }
+
+  if (ev.kind === 'b2c' && (t.kind === 'withdrawal' || t.kind === 'commission_withdrawal')) {
+    if (ev.status === 'success') await settlePayout(t, { receipt: ev.receipt, receiverName: ev.receiverName });
+    else if (ev.status === 'failed') await refund(t, ev.resultDesc || 'M-Pesa could not pay it');
+    else if (ev.status === 'timeout') {
+      // Unknown: the money stays held until an admin checks with M-Pesa.
+      await MoneyTxn.updateOne({ _id: t._id, status: 'processing' }, { $set: { status: 'review', reviewReason: ev.resultDesc || 'M-Pesa timed out' } });
+    }
+    return;
+  }
+
+  if (ev.kind === 'status' && (t.kind === 'withdrawal' || t.kind === 'commission_withdrawal')) {
+    const said = ev.balances?.transactionStatus || ev.status;
+    await MoneyTxn.updateOne({ _id: t._id }, { $set: { statusCheck: { at: new Date(), status: said, desc: ev.resultDesc } } });
+    // M-Pesa confirms it was paid: settle it (the money did leave). A failed check proves nothing.
+    if (ev.status === 'success' && /complete/i.test(said)) await settlePayout(t, { receipt: ev.receipt || t.receipt, receiverName: ev.receiverName || t.receiverName }, { from: ['processing', 'review'] });
+  }
+}
+
+/** Admin decision on a payout under review: it was paid, or it wasn't (money goes back). */
+export async function resolvePayout(adminId, txnId, { outcome, note }) {
+  const t = await MoneyTxn.findById(txnId);
+  if (!t || !['withdrawal', 'commission_withdrawal'].includes(t.kind)) throw new HttpError(404, 'Payout not found');
+  if (t.status !== 'review') throw new HttpError(409, 'Only payouts under review can be resolved by hand');
+  const ok = outcome === 'paid' ? await settlePayout(t, { receipt: t.receipt, receiverName: t.receiverName }, { from: ['review'] }) : await refund(t, `Refunded after review: ${note}`, { from: ['review'] });
+  if (!ok) throw new HttpError(409, 'It changed meanwhile. Reload.');
+  await MoneyTxn.updateOne({ _id: t._id }, { $set: { resolution: { outcome, note, by: adminId, at: new Date() } } });
+  return MoneyTxn.findById(t._id);
+}
+
+export async function myTransactions(userId, { before } = {}) {
+  const uid = new mongoose.Types.ObjectId(String(userId));
+  const filter = {
+    $and: [
+      { $or: [{ user: uid, kind: { $ne: 'commission_withdrawal' } }, { toUser: uid }] },
+      // (A top-up waiting for its M-Pesa prompt shows for a few minutes, then only once answered.)
+      { $or: [{ status: { $ne: 'pending' } }, { createdAt: { $gte: new Date(Date.now() - 10 * 60_000) } }] },
+    ],
+  };
+  if (before) filter.createdAt = { $lt: new Date(before) };
+  const list = await MoneyTxn.find(filter).sort({ createdAt: -1 }).limit(30).lean();
+  const ids = list.flatMap((t) => [t.user, t.toUser]).filter(Boolean);
+  const wallets = await Wallet.find({ user: { $in: ids } }, 'user fullName').lean();
+  const names = new Map(wallets.map((w) => [String(w.user), w.fullName]));
+  return { transactions: list.map((t) => txnView(t, userId, names)), hasMore: list.length === 30 };
+}
