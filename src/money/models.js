@@ -41,6 +41,14 @@ const walletSchema = new mongoose.Schema(
       holdUntil: Date,
     },
     verifiedPhones: { type: [String], default: [] }, // numbers that have topped up (information only)
+    // Fingerprint confirmation (BIO-04): one public key per phone; the private key never leaves
+    // the phone's keystore and only works after a fingerprint. Never the fingerprint itself.
+    biometricKeys: {
+      type: [{ _id: false, keyId: String, publicKey: String, label: String, createdAt: Date }],
+      default: undefined,
+    },
+    // The one-time challenge a fingerprint signs (2 minutes, used once).
+    bioChallenge: { type: { _id: false, value: String, expiresAt: Date }, default: undefined, select: false },
     closedAt: Date,
   },
   { timestamps: true }

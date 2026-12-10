@@ -4,7 +4,7 @@ import rateLimit from 'express-rate-limit';
 import { HttpError, handle } from '../middleware/errors.js';
 import { clientIp } from '../devices.js';
 import { LEGAL } from '../money/legal.js';
-import { changePin, myTransactions, onMpesaResult, optIn, recipient, send, setDestination, settings, topUp, walletView, withdraw, withdrawalFee } from '../money/service.js';
+import { biometricChallenge, disableBiometric, enableBiometric, changePin, myTransactions, onMpesaResult, optIn, recipient, send, setDestination, settings, topUp, walletView, withdraw, withdrawalFee } from '../money/service.js';
 import { mpesaSecret } from '../money/mpesa.js';
 
 // The wallet (signed in): GET /api/wallet, opt-in, PIN, top-up, send, withdraw, history.
@@ -40,6 +40,9 @@ router.get('/recipient/:id', handle(async (req, res) => res.json({ recipient: aw
 router.post('/topup', moneyLimit, handle(async (req, res) => res.status(201).json(await topUp(req.userId, { ...req.body, key: keyOf(req) }))));
 router.post('/send', moneyLimit, handle(async (req, res) => res.status(201).json(await send(req.userId, { ...req.body, key: keyOf(req) }))));
 router.post('/withdraw', moneyLimit, handle(async (req, res) => res.status(201).json(await withdraw(req.userId, { ...req.body, key: keyOf(req) }))));
+// Fingerprint (BIO-*): turn on for this phone (PIN), off, and a one-time challenge to sign.
+router.put('/biometric', moneyLimit, handle(async (req, res) => res.json(req.body?.enable === false ? await disableBiometric(req.userId, req.body) : await enableBiometric(req.userId, req.body || {}))));
+router.post('/biometric/challenge', moneyLimit, handle(async (req, res) => res.json(await biometricChallenge(req.userId))));
 router.get('/transactions', handle(async (req, res) => res.json(await myTransactions(req.userId, { before: req.query.before }))));
 
 export default router;

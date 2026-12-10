@@ -95,11 +95,20 @@ export async function requireWallet(userId, opts) {
   return w;
 }
 
-/** Checks the transaction PIN; 5 wrong tries lock money actions for 30 minutes. */
-export async function checkPin(wallet, pin) {
+/**
+ * Checks the transaction PIN; 5 wrong tries lock money actions for 30 minutes.
+ * `pin` may instead be a fingerprint confirmation { keyId, challenge, signature } (BIO-05),
+ * except where the PIN is always required (`pinOnly`: changing the PIN or the withdrawal
+ * number, turning fingerprint on: BIO-06).
+ */
+export async function checkPin(wallet, pin, { pinOnly = false } = {}) {
   if (wallet.pinLockedUntil && wallet.pinLockedUntil > new Date()) {
     const mins = Math.ceil((wallet.pinLockedUntil - Date.now()) / 60_000);
     throw new HttpError(423, `Too many wrong PINs. Try again in ${mins} minute${mins === 1 ? '' : 's'}.`);
+  }
+  if (pin && typeof pin === 'object') {
+    if (pinOnly) throw new HttpError(403, 'Enter your PIN for this', undefined, 'pin_required');
+    return checkFingerprint(wallet, pin);
   }
   if (await bcrypt.compare(String(pin || ''), wallet.pinHash)) {
     if (wallet.pinFails) await Wallet.updateOne({ _id: wallet._id }, { $set: { pinFails: 0 }, $unset: { pinLockedUntil: 1 } });
@@ -109,6 +118,66 @@ export async function checkPin(wallet, pin) {
   const lock = fails >= PIN_ATTEMPTS;
   await Wallet.updateOne({ _id: wallet._id }, lock ? { $set: { pinFails: 0, pinLockedUntil: new Date(Date.now() + PIN_LOCK_MS) } } : { $set: { pinFails: fails } });
   throw new HttpError(403, lock ? 'Too many wrong PINs. Money actions are locked for 30 minutes.' : `Wrong PIN. ${PIN_ATTEMPTS - fails} attempt${PIN_ATTEMPTS - fails === 1 ? '' : 's'} left.`, undefined, 'wrong_pin');
+}
+
+// ---------------------------------------------------------------- fingerprint (BIO-*)
+
+const BIO_CHALLENGE_MS = 2 * 60_000;
+
+/** A fingerprint confirmation: the phone's key signed this person's current one-time challenge. */
+async function checkFingerprint(wallet, proof) {
+  const key = (wallet.biometricKeys || []).find((k) => k.keyId === String(proof.keyId || ''));
+  if (!key) throw new HttpError(403, 'Fingerprint isn’t set up for this phone any more. Use your PIN.', undefined, 'biometric_unknown');
+  // Used once: taken off the wallet as it's checked, so a signature can't be replayed.
+  const w = await Wallet.findOneAndUpdate(
+    { _id: wallet._id, 'bioChallenge.value': String(proof.challenge || ''), 'bioChallenge.expiresAt': { $gt: new Date() } },
+    { $unset: { bioChallenge: 1 } },
+    { projection: { _id: 1 } }
+  );
+  if (!w) throw new HttpError(403, 'That fingerprint confirmation expired. Try again.', undefined, 'biometric_expired');
+  let ok = false;
+  try {
+    const publicKey = crypto.createPublicKey({ key: Buffer.from(key.publicKey, 'base64'), format: 'der', type: 'spki' });
+    ok = crypto.verify('sha256', Buffer.from(String(proof.challenge)), { key: publicKey, dsaEncoding: 'der' }, Buffer.from(String(proof.signature || ''), 'base64'));
+  } catch {
+    ok = false;
+  }
+  if (!ok) throw new HttpError(403, 'Fingerprint confirmation failed. Use your PIN.', undefined, 'biometric_failed');
+}
+
+/** A fresh one-time challenge for the fingerprint to sign. */
+export async function biometricChallenge(userId) {
+  const w = await requireWallet(userId);
+  if (!w.biometricKeys?.length) throw new HttpError(409, 'Fingerprint isn’t on', undefined, 'biometric_off');
+  const value = crypto.randomBytes(24).toString('base64url');
+  await Wallet.updateOne({ _id: w._id }, { $set: { bioChallenge: { value, expiresAt: new Date(Date.now() + BIO_CHALLENGE_MS) } } });
+  return { challenge: value };
+}
+
+/** Turns fingerprint on for this phone (the PIN is always needed: BIO-06). */
+export async function enableBiometric(userId, { pin, publicKey, label }) {
+  const w = await requireWallet(userId, { withPin: true });
+  await checkPin(w, pin, { pinOnly: true });
+  let der;
+  try {
+    der = Buffer.from(String(publicKey || ''), 'base64');
+    const k = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+    if (k.asymmetricKeyType !== 'ec') throw new Error('not EC');
+  } catch {
+    throw new HttpError(400, 'This phone’s fingerprint key isn’t valid');
+  }
+  const keyId = crypto.randomBytes(9).toString('base64url');
+  const keys = (w.biometricKeys || []).slice(-4); // up to 5 phones
+  keys.push({ keyId, publicKey: der.toString('base64'), label: String(label || 'Phone').slice(0, 60), createdAt: new Date() });
+  await Wallet.updateOne({ _id: w._id }, { $set: { biometricKeys: keys } });
+  return { keyId };
+}
+
+/** Turns fingerprint off for a phone (its key is forgotten). */
+export async function disableBiometric(userId, { keyId }) {
+  const w = await requireWallet(userId);
+  await Wallet.updateOne({ _id: w._id }, { $pull: { biometricKeys: { keyId: String(keyId || '') } } });
+  return { ok: true };
 }
 
 /** Runs once per idempotency key per person: a retry returns the first result (MNY-10). */
@@ -161,10 +230,12 @@ export async function walletView(userId) {
     balance,
     maxWithdrawal: maxWithdrawal(balance, s),
     destination: d.phone
-      ? { phone: d.phone, confirmed: true,holdUntil: d.holdUntil && d.holdUntil > new Date() ? d.holdUntil : null }
+      ? { phone: d.phone, confirmed: true, holdUntil: d.holdUntil && d.holdUntil > new Date() ? d.holdUntil : null }
       : null,
     pinLockedUntil: w.pinLockedUntil && w.pinLockedUntil > new Date() ? w.pinLockedUntil : null,
     consents: w.consents.map((c) => ({ type: c.type, version: c.version, acceptedAt: c.acceptedAt })),
+    // Phones with fingerprint on (each phone remembers its own keyId).
+    biometricKeys: (w.biometricKeys || []).map((k) => ({ keyId: k.keyId, label: k.label, createdAt: k.createdAt })),
     fees,
     limits,
   };
@@ -220,7 +291,7 @@ export async function optIn(userId, b, { ip, device }) {
 
 export async function changePin(userId, { currentPin, pin, pinConfirm }) {
   const w = await requireWallet(userId, { withPin: true });
-  await checkPin(w, currentPin);
+  await checkPin(w, currentPin, { pinOnly: true });
   const problem = pinProblem(pin);
   if (problem) throw new HttpError(400, problem);
   if (pin !== pinConfirm) throw new HttpError(400, 'The two PINs don’t match');
@@ -230,7 +301,7 @@ export async function changePin(userId, { currentPin, pin, pinConfirm }) {
 /** Sets or changes the withdrawal number (own number only). A change waits 24 hours (WAL-10). */
 export async function setDestination(userId, { phone, pin }) {
   const w = await requireWallet(userId, { withPin: true });
-  await checkPin(w, pin);
+  await checkPin(w, pin, { pinOnly: true }); // (always the PIN: BIO-06)
   const p = kenyan(phone);
   if (!p) throw new HttpError(400, 'Enter a Safaricom number');
   if (w.destination?.phone === p) return walletView(userId);
