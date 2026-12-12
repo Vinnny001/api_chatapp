@@ -33,10 +33,10 @@ export const LEGAL = {
     sections: [
       ['1. What a wallet is', 'A ChatApp wallet is not a bank account and earns no interest. Money is held through M-Pesa, separate from ChatApp’s own money.'],
       ['2. Opting in', 'You must consent and accept this agreement before you can have a wallet, send money or receive money. Until then you can only chat.'],
-      ['3. Identity checks', 'We check your name, ID number and date of birth. The name must match your M-Pesa registered name.'],
-      ['4. Top-up and withdrawals', 'You top up by M-Pesa. You withdraw only to an M-Pesa number in your own name, confirmed by topping up from it once. Changing the number needs your PIN, and withdrawals to the new number start 24 hours later.'],
+      ['3. Identity checks', 'We check your name and date of birth. The name must match your M-Pesa registered name. Group money roles (officiating admin, treasurer, signatory) also need ID verification.'],
+      ['4. Top-up and withdrawals', 'You top up by M-Pesa. You withdraw only to an M-Pesa number in your own name. Changing the number needs your PIN, and withdrawals to the new number start 24 hours later.'],
       ['5. Sending money', 'You can send only to people who have turned on payments. Check the name shown before you pay. Sending to another ChatApp user is free. Payments are final once accepted. Limits apply.'],
-      ['6. Fees', 'Withdrawals to M-Pesa below KES 100 are free. From KES 100 the fee is 1.5% of the amount, at least KES 10. The fee is shown before you confirm.'],
+      ['6. Fees', 'Withdrawals to M-Pesa below KES 100 are free. From KES 100 a fee applies, as shown in the app’s withdrawal fees. The fee is shown before you confirm. Sending to another ChatApp user is free.'],
       ['7. Limits', 'Up to KES 70,000 per transaction and KES 250,000 per day for sends and withdrawals. We tell you before limits change.'],
       ['8. Security', 'Use your PIN. We will never ask for your PIN. Report any payment you did not make immediately.'],
       ['9. Payment records', 'Records of payments are not end-to-end encrypted, so that money can be accounted for and disputes resolved.'],

@@ -34,20 +34,58 @@ export async function settings() {
 }
 export const forgetSettings = () => (cached = null);
 
-/** ChatApp's commission on a withdrawal of `amount`: free below KES 100, else 1.5%, at least KES 10. */
+/** What M-Pesa charges ChatApp for moving `amount`, by the admin's charges table (an estimate). */
+export const DEFAULT_PAYOUT_COSTS = [
+  { upTo: 1500, fee: 5 },
+  { upTo: 5000, fee: 9 },
+  { upTo: 20000, fee: 11 },
+  { upTo: 250000, fee: 13 },
+];
+export function mpesaCostOf(amount, bands, fallback = []) {
+  const list = (bands?.length ? bands : fallback).slice().sort((a, b) => a.upTo - b.upTo);
+  if (!list.length) return 0;
+  return (list.find((b) => amount <= b.upTo) || list[list.length - 1]).fee;
+}
+
+/**
+ * ChatApp's withdrawal fee table, like M-Pesa's: a fixed fee per amount range (upTo inclusive;
+ * above the last range its fee applies). Free below KES 100. Kept well below M-Pesa's own
+ * withdrawal charges to encourage withdrawing through ChatApp, and above what M-Pesa charges
+ * ChatApp for the payout. Editable on the admin page.
+ */
+export const DEFAULT_WITHDRAW_FEES = [
+  { upTo: 99, fee: 0 },
+  { upTo: 500, fee: 7 },
+  { upTo: 1000, fee: 10 },
+  { upTo: 1500, fee: 12 },
+  { upTo: 2500, fee: 15 },
+  { upTo: 5000, fee: 20 },
+  { upTo: 10000, fee: 25 },
+  { upTo: 20000, fee: 30 },
+  { upTo: 35000, fee: 35 },
+  { upTo: 50000, fee: 40 },
+  { upTo: 250000, fee: 45 },
+];
+export const feeTable = (s) => (s.withdrawFees?.length ? s.withdrawFees : DEFAULT_WITHDRAW_FEES).slice().sort((x, y) => x.upTo - y.upTo);
+
+/**
+ * ChatApp's fee on a withdrawal of `amount`. The admin chooses the rule: 'table' (fixed fee per
+ * amount range, the default) or 'percent' (free below feeFreeBelow, else feeRate, at least feeMin).
+ */
+export const feeMode = (s) => (s.feeMode === 'percent' ? 'percent' : 'table');
 export function withdrawalFee(amount, s) {
-  if (amount < s.feeFreeBelow) return 0;
-  return Math.max(s.feeMin, Math.ceil(amount * s.feeRate));
+  if (!amount || amount <= 0) return 0;
+  if (feeMode(s) === 'percent') return amount < s.feeFreeBelow ? 0 : Math.max(s.feeMin, Math.ceil(amount * s.feeRate));
+  const t = feeTable(s);
+  return (t.find((b) => amount <= b.upTo) || t[t.length - 1]).fee;
 }
 
 /** The most that can be withdrawn from `balance` with its fee on top. */
 export function maxWithdrawal(balance, s) {
   const cap = Math.min(balance, s.withdrawMax);
-  // Free amounts (below feeFreeBelow), and paid ones, where amount + fee only grows with the
-  // amount, so the largest that fits is found by halving.
-  const free = Math.min(cap, s.feeFreeBelow - 1);
-  let best = free >= WITHDRAW_MIN ? free : 0;
-  let lo = Math.max(WITHDRAW_MIN, s.feeFreeBelow);
+  // amount + fee only grows with the amount (fees never fall), so the largest that fits is found by halving.
+  let best = 0;
+  let lo = WITHDRAW_MIN;
   let hi = cap;
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
@@ -215,7 +253,13 @@ export function txnView(t, viewerId, names = new Map()) {
 /** What the app needs: is payments on, the balance, the withdrawal number, fees and limits. */
 export async function walletView(userId) {
   const [w, s] = await Promise.all([walletOf(userId), settings()]);
-  const fees = { freeBelow: s.feeFreeBelow, rate: s.feeRate, min: s.feeMin };
+  const table = feeTable(s);
+  // freeBelow: the first amount that pays a fee (e.g. 100 when 1–99 is free).
+  const firstPaid = table.findIndex((b) => b.fee > 0);
+  const fees =
+    feeMode(s) === 'percent'
+      ? { mode: 'percent', rate: s.feeRate, min: s.feeMin, freeBelow: s.feeFreeBelow }
+      : { mode: 'table', table, freeBelow: firstPaid < 0 ? 1e9 : firstPaid === 0 ? 1 : table[firstPaid - 1].upTo + 1 };
   const limits = { topupMin: TOPUP_MIN, topupMax: s.topupMax, sendMax: s.sendMax, sendDailyMax: s.sendDailyMax, withdrawMin: WITHDRAW_MIN, withdrawMax: s.withdrawMax, withdrawDailyMax: s.withdrawDailyMax };
   if (!w) {
     const user = await User.findById(userId, 'phone').lean();
@@ -506,13 +550,14 @@ async function refund(t, reason, { from = ['processing', 'review'] } = {}) {
 }
 
 /** Pays the amount out and books the fee as ChatApp's commission. Once only. */
-async function settlePayout(t, { receipt, receiverName }, { from = ['processing', 'review'] } = {}) {
+async function settlePayout(t, { receipt, receiverName, chargesPaidFunds }, { from = ['processing', 'review'] } = {}) {
   let done = false;
+  const mpesaCost = mpesaCostOf(t.amount, (await settings()).payoutCosts, DEFAULT_PAYOUT_COSTS);
   const wallet = t.kind === 'withdrawal' ? await Wallet.findOne({ user: t.user }, 'fullName').lean() : null;
   await inTransaction(async (session) => {
     const r = await MoneyTxn.updateOne(
       { _id: t._id, status: { $in: from } },
-      { $set: { status: 'completed', receipt, receiverName, nameMismatch: wallet && receiverName ? !namesMatch(wallet.fullName, receiverName) : undefined, completedAt: new Date() } },
+      { $set: { status: 'completed', receipt, receiverName, mpesaCost, chargesPaidFunds, nameMismatch: wallet && receiverName ? !namesMatch(wallet.fullName, receiverName) : undefined, completedAt: new Date() } },
       { session }
     );
     if (!r.modifiedCount) return;
@@ -599,7 +644,7 @@ export async function onMpesaResult(ev) {
     }
     let credited = false;
     await inTransaction(async (session) => {
-      const r = await MoneyTxn.updateOne({ _id: t._id, status: 'pending' }, { $set: { status: 'completed', receipt: ev.receipt, completedAt: new Date() } }, { session });
+      const r = await MoneyTxn.updateOne({ _id: t._id, status: 'pending' }, { $set: { status: 'completed', receipt: ev.receipt, mpesaCost: mpesaCostOf(t.amount, (await settings()).topupCosts, []), completedAt: new Date() } }, { session });
       if (!r.modifiedCount) return;
       await post(session, { txn: t._id, type: 'contribution', ref: ev.receipt, actor: t.user, lines: [{ from: ACCOUNTS.mpesa, to: ACCOUNTS.item(t.item), amount: t.amount }] });
       credited = true;
@@ -620,7 +665,7 @@ export async function onMpesaResult(ev) {
     }
     let credited = false;
     await inTransaction(async (session) => {
-      const r = await MoneyTxn.updateOne({ _id: t._id, status: 'pending' }, { $set: { status: 'completed', receipt: ev.receipt, completedAt: new Date() } }, { session });
+      const r = await MoneyTxn.updateOne({ _id: t._id, status: 'pending' }, { $set: { status: 'completed', receipt: ev.receipt, mpesaCost: mpesaCostOf(t.amount, (await settings()).topupCosts, []), completedAt: new Date() } }, { session });
       if (!r.modifiedCount) return;
       await post(session, { txn: t._id, type: 'topup', ref: ev.receipt, lines: [{ from: ACCOUNTS.mpesa, to: ACCOUNTS.user(t.user), amount: t.amount }] });
       credited = true;
@@ -635,7 +680,7 @@ export async function onMpesaResult(ev) {
   }
 
   if (ev.kind === 'b2c' && PAYOUT_KINDS.includes(t.kind)) {
-    if (ev.status === 'success') await settlePayout(t, { receipt: ev.receipt, receiverName: ev.receiverName });
+    if (ev.status === 'success') await settlePayout(t, { receipt: ev.receipt, receiverName: ev.receiverName, chargesPaidFunds: Number.isFinite(ev.chargesPaidFunds) ? ev.chargesPaidFunds : undefined });
     else if (ev.status === 'failed') await refund(t, ev.resultDesc || 'M-Pesa could not pay it');
     else if (ev.status === 'timeout') {
       // Unknown: the money stays held until an admin checks with M-Pesa.

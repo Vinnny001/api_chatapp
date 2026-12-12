@@ -133,10 +133,15 @@ const moneyTxnSchema = new mongoose.Schema(
     statusCheck: { type: { _id: false, at: Date, status: String, desc: String }, default: undefined },
     reviewReason: String,
     resolution: { type: { _id: false, outcome: String, note: String, by: ObjectId, at: Date }, default: undefined },
+    // What M-Pesa charges ChatApp for it, from the charges table in money settings (an estimate),
+    // and, for payouts, the charges account balance M-Pesa reported right after it.
+    mpesaCost: { type: Number, default: undefined },
+    chargesPaidFunds: { type: Number, default: undefined },
     completedAt: Date,
   },
   { timestamps: true }
 );
+moneyTxnSchema.index({ status: 1, completedAt: -1 });
 moneyTxnSchema.index({ user: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 moneyTxnSchema.index({ user: 1, createdAt: -1 });
 moneyTxnSchema.index({ toUser: 1, createdAt: -1 });
@@ -146,7 +151,12 @@ moneyTxnSchema.index({ kind: 1, createdAt: -1 });
 const moneySettingsSchema = new mongoose.Schema(
   {
     _id: { type: String, default: 'main' },
-    feeRate: { type: Number, default: 0.015 }, // 1.5% of a withdrawal
+    // The withdrawal fee table ([{ upTo, fee }], like M-Pesa's). Empty: the built-in table
+    // (DEFAULT_WITHDRAW_FEES in service.js). feeRate/feeMin/feeFreeBelow: the old percentage rule, unused.
+    withdrawFees: { type: [{ _id: false, upTo: Number, fee: Number }], default: undefined },
+    // Which rule applies: 'table' (the ranges above) or 'percent' (feeRate, at least feeMin, free below feeFreeBelow).
+    feeMode: { type: String, enum: ['table', 'percent'], default: 'table' },
+    feeRate: { type: Number, default: 0.015 },
     feeMin: { type: Number, default: 10 }, // at least KES 10
     feeFreeBelow: { type: Number, default: 100 }, // withdrawals below KES 100 are free
     topupMax: { type: Number, default: 70_000 },
@@ -154,6 +164,20 @@ const moneySettingsSchema = new mongoose.Schema(
     sendDailyMax: { type: Number, default: 250_000 }, // per day
     withdrawMax: { type: Number, default: 70_000 },
     withdrawDailyMax: { type: Number, default: 250_000 },
+    // What M-Pesa charges ChatApp, by amount band ([{ upTo, fee }], ascending; above the last band
+    // the last fee applies). An estimate for the admin page: set it to the paybill's real tariff.
+    // payoutCosts: B2C (withdrawals). topupCosts: STK top-ups and M-Pesa contributions (0 when
+    // the paybill is on Business Bouquet, where the customer pays).
+    payoutCosts: {
+      type: [{ _id: false, upTo: Number, fee: Number }],
+      default: () => [
+        { upTo: 1500, fee: 5 },
+        { upTo: 5000, fee: 9 },
+        { upTo: 20000, fee: 11 },
+        { upTo: 250000, fee: 13 },
+      ],
+    },
+    topupCosts: { type: [{ _id: false, upTo: Number, fee: Number }], default: () => [] },
     updatedBy: ObjectId,
   },
   { timestamps: true }

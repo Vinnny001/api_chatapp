@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import mongoose from 'mongoose';
-import { Conversation, User } from '#shared';
+import { Conversation, Message, User } from '#shared';
 import { HttpError, handle } from '../middleware/errors.js';
 import { logAction } from '../staff.js';
 import { ACCOUNTS } from '../money/ledger.js';
@@ -44,6 +44,126 @@ router.get(
       verifications: verifications.map((v) => ({ user: people.get(String(v.user)) || { id: String(v.user), name: 'Deleted account' }, fullName: v.fullName, submittedAt: v.submittedAt, pep: v.pep })),
       financeRequests: requests.map((r) => ({ group: group(r.conversation), admin: people.get(String(r.officiatingAdmin)) || null, groupType: r.request?.groupType, submittedAt: r.request?.submittedAt })),
       disputes: disputes.map((d) => ({ id: String(d._id), group: group(d.conversation), raisedBy: people.get(String(d.raisedBy)) || null, type: d.type, typeLabel: DISPUTE_TYPES[d.type], status: d.status, createdAt: d.createdAt, overdue: Date.now() - d.createdAt > 48 * 3600_000 })),
+    });
+  })
+);
+
+/**
+ * Every group on ChatApp (not only those with payments): name, size, admins, creator, when
+ * created and last active, and its payments state and pot. ?q= searches names; ?finance=on
+ * keeps only groups with payments; ?sort=active|members|pot|new; ?page=.
+ */
+router.get(
+  '/all',
+  handle(async (req, res) => {
+    const PAGE = 50;
+    const page = Math.max(0, Number(req.query.page) || 0);
+    const filter = { type: 'group' };
+    const q = String(req.query.q || '').trim();
+    if (q) filter.name = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    const finances = await GroupFinance.find({ $or: [{ state: { $ne: 'off' } }, { historyStartedAt: { $exists: true } }] }, 'conversation state').lean();
+    const stateOf = new Map(finances.map((f) => [String(f.conversation), f.state]));
+    if (req.query.finance === 'on') filter._id = { $in: finances.map((f) => f.conversation) };
+    const sort = { members: { size: -1 }, new: { createdAt: -1 } }[req.query.sort] || { lastMessageAt: -1 };
+    const [total, convs] = await Promise.all([
+      Conversation.countDocuments(filter),
+      Conversation.aggregate([
+        { $match: filter },
+        { $addFields: { size: { $size: '$participants' }, admins: { $size: { $filter: { input: '$participants', cond: { $eq: ['$$this.role', 'admin'] } } } } } },
+        { $sort: sort },
+        { $skip: page * PAGE },
+        { $limit: PAGE },
+        { $project: { name: 1, avatarUrl: 1, size: 1, admins: 1, createdBy: 1, createdAt: 1, lastMessageAt: 1 } },
+      ]),
+    ]);
+    const ids = convs.map((c) => c._id);
+    const items = await GroupItem.find({ conversation: { $in: ids } }, '_id conversation status').lean();
+    const balances = await MoneyAccount.find({ _id: { $in: items.map((i) => ACCOUNTS.item(i._id)) } }).lean();
+    const bal = new Map(balances.map((b) => [b._id, b.balance]));
+    const pot = new Map();
+    const active = new Map();
+    for (const i of items) {
+      const k = String(i.conversation);
+      pot.set(k, (pot.get(k) || 0) + (bal.get(ACCOUNTS.item(i._id)) || 0));
+      if (['pending', 'active'].includes(i.status)) active.set(k, (active.get(k) || 0) + 1);
+    }
+    const people = await names(convs.map((c) => c.createdBy));
+    const groups = convs.map((c) => ({
+      id: String(c._id),
+      name: c.name || 'Group',
+      avatarUrl: c.avatarUrl || null,
+      members: c.size,
+      admins: c.admins,
+      createdBy: c.createdBy ? people.get(String(c.createdBy)) || { id: String(c.createdBy), name: 'Deleted account' } : null,
+      createdAt: c.createdAt,
+      lastMessageAt: c.lastMessageAt,
+      finance: stateOf.get(String(c._id)) || 'off',
+      pot: pot.get(String(c._id)) || 0,
+      activeItems: active.get(String(c._id)) || 0,
+    }));
+    if (req.query.sort === 'pot') groups.sort((a, b) => b.pot - a.pot);
+    const [allGroups, withPayments, potTotal] = await Promise.all([
+      Conversation.countDocuments({ type: 'group' }),
+      Promise.resolve(finances.filter((f) => f.state !== 'off').length),
+      MoneyAccount.aggregate([{ $match: { _id: /^item:/ } }, { $group: { _id: null, n: { $sum: '$balance' } } }]),
+    ]);
+    res.json({ groups, total, page, pageSize: PAGE, stats: { groups: allGroups, withPayments, inPots: potTotal[0]?.n || 0 } });
+  })
+);
+
+/** One group's details (any group): settings, members with roles and join dates, activity. */
+router.get(
+  '/info/:id',
+  handle(async (req, res) => {
+    const conv = await Conversation.findById(oid(req.params.id)).lean();
+    if (!conv || conv.type !== 'group') throw new HttpError(404, 'Group not found');
+    const since = new Date(Date.now() - 30 * 24 * 3600_000);
+    const [people, messages, recent, verified, wallets, f] = await Promise.all([
+      names([conv.createdBy, ...conv.participants.map((p) => p.user)]),
+      Message.countDocuments({ conversation: conv._id }),
+      Message.countDocuments({ conversation: conv._id, createdAt: { $gte: since } }),
+      RoleVerification.find({ user: { $in: conv.participants.map((p) => p.user) }, status: 'approved' }, 'user').lean(),
+      Wallet.find({ user: { $in: conv.participants.map((p) => p.user) }, status: 'active' }, 'user').lean(),
+      GroupFinance.findOne({ conversation: conv._id }).lean(),
+    ]);
+    const ok = new Set(verified.map((v) => String(v.user)));
+    const on = new Set(wallets.map((w) => String(w.user)));
+    await logAction(req.userId, 'groups.infoViewed', { details: `${conv.name || 'Group'} (${conv._id})` });
+    res.json({
+      group: {
+        id: String(conv._id),
+        name: conv.name || 'Group',
+        description: conv.description || '',
+        avatarUrl: conv.avatarUrl || null,
+        createdBy: conv.createdBy ? people.get(String(conv.createdBy)) || { id: String(conv.createdBy), name: 'Deleted account' } : null,
+        createdAt: conv.createdAt,
+        lastMessageAt: conv.lastMessageAt,
+        messages,
+        messagesLast30: recent,
+        settings: {
+          onlyAdminsCanSend: !!conv.onlyAdminsCanSend,
+          editInfo: conv.permissions?.editInfo || 'admins',
+          addMembers: conv.permissions?.addMembers || 'admins',
+          approveJoins: !!conv.approveJoins,
+          inviteLink: !!conv.inviteCode,
+          disappearingSeconds: conv.disappearingSeconds || 0,
+          encrypted: !!conv.mls?.enabled,
+        },
+        joinRequests: conv.joinRequests?.length || 0,
+        members: conv.participants
+          .map((p) => ({
+            ...(people.get(String(p.user)) || { id: String(p.user), name: 'Deleted account' }),
+            role: p.role,
+            joinedAt: p.joinedAt,
+            payments: on.has(String(p.user)),
+            verified: ok.has(String(p.user)),
+            officiating: f?.officiatingAdmin && String(f.officiatingAdmin) === String(p.user),
+            treasurer: f?.treasurer && String(f.treasurer) === String(p.user),
+            signatory: (f?.signatories || []).some((s) => String(s) === String(p.user)),
+          }))
+          .sort((a, b) => (a.role === b.role ? new Date(a.joinedAt) - new Date(b.joinedAt) : a.role === 'admin' ? -1 : 1)),
+      },
+      finance: f ? { state: f.state } : { state: 'off' },
     });
   })
 );
@@ -130,7 +250,7 @@ router.get(
   handle(async (req, res) => {
     const conv = await Conversation.findById(oid(req.params.id));
     if (!conv) throw new HttpError(404, 'Group not found');
-    const f = await financeOf(conv);
+    const f = (await GroupFinance.findOne({ conversation: conv._id })) || (await financeOf(conv));
     const [items, contribs, withdrawals, disputes, votes] = await Promise.all([
       GroupItem.find({ conversation: conv._id }).sort({ createdAt: -1 }).lean(),
       Contribution.find({ conversation: conv._id }).sort({ createdAt: -1 }).limit(200).lean(),

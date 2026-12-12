@@ -9,7 +9,8 @@ import { logAction } from '../staff.js';
 import { ACCOUNTS, balanceOf, verifyLedger } from './ledger.js';
 import { MoneyAccount, MoneySettings, MoneyTxn, MpesaBalance, Wallet } from './models.js';
 import { MpesaServiceError, requestBalance, requestStatus, serviceHealth } from './mpesa.js';
-import { PAYOUT_KINDS, forgetSettings, resolvePayout, settings, withdrawCommission } from './service.js';
+import { DEFAULT_PAYOUT_COSTS, PAYOUT_KINDS, feeMode, feeTable, forgetSettings, mpesaCostOf, resolvePayout, settings, withdrawCommission } from './service.js';
+import { GroupItem } from '../groups/models.js';
 
 // Admin page → Money (mounted under /api/admin/money, behind the admins-only check): what's held,
 // ChatApp's commission and withdrawing it, every transaction, fees and limits, the ledger check
@@ -37,6 +38,7 @@ const txnOut = (t, names) => ({
   status: t.status,
   amount: t.amount,
   fee: t.fee || 0,
+  mpesaCost: t.mpesaCost ?? null,
   phone: t.phone || null,
   user: t.user ? { id: String(t.user), name: names.get(String(t.user)) || 'Deleted account' } : null,
   toUser: t.toUser ? { id: String(t.toUser), name: names.get(String(t.toUser)) || 'Deleted account' } : null,
@@ -52,49 +54,124 @@ const txnOut = (t, names) => ({
   completedAt: t.completedAt || null,
 });
 
-/** Everything at a glance: balances, what M-Pesa should hold, what needs attention. */
+/**
+ * Everything at a glance (?days=1|7|30|90|365|0 for all time): balances, what M-Pesa should
+ * hold, activity by kind, ChatApp's income against what M-Pesa charges, by day and by
+ * withdrawal size, the biggest wallets and group pots, and what needs attention.
+ */
 router.get(
   '/summary',
-  handle(async (_req, res) => {
+  handle(async (req, res) => {
     const DAY = 24 * 3600 * 1000;
-    const since = new Date(Date.now() - 30 * DAY);
-    const [wallets, userTotal, commission, hold, external, review, processing, lastBalance, s, last30, health] = await Promise.all([
+    const days = [1, 7, 30, 90, 365, 0].includes(Number(req.query.days)) ? Number(req.query.days) : 30;
+    const since = days ? new Date(Date.now() - days * DAY) : new Date(0);
+    const done = { status: 'completed', completedAt: { $gte: since } };
+    const s = await settings();
+    const [wallets, userTotal, potTotal, commission, hold, external, review, processing, failed, lastBalance, byKind, daily, payouts, topWallets, topPots, charges, health, newWallets] = await Promise.all([
       Wallet.countDocuments({ status: 'active' }),
-      MoneyAccount.aggregate([{ $match: { _id: /^user:/ } }, { $group: { _id: null, n: { $sum: '$balance' } } }]),
+      MoneyAccount.aggregate([{ $match: { _id: /^user:/ } }, { $group: { _id: null, n: { $sum: '$balance' }, funded: { $sum: { $cond: [{ $gt: ['$balance', 0] }, 1, 0] } } } }]),
+      MoneyAccount.aggregate([{ $match: { _id: /^item:/ } }, { $group: { _id: null, n: { $sum: '$balance' } } }]),
       balanceOf(ACCOUNTS.commission),
       balanceOf(ACCOUNTS.hold),
       balanceOf(ACCOUNTS.mpesa),
       MoneyTxn.countDocuments({ status: 'review' }),
       MoneyTxn.countDocuments({ status: 'processing' }),
+      MoneyTxn.countDocuments({ status: 'failed', updatedAt: { $gte: since } }),
       MpesaBalance.findOne({ status: { $exists: true } }).sort({ updatedAt: -1 }).lean(),
-      settings(),
       MoneyTxn.aggregate([
-        { $match: { status: 'completed', completedAt: { $gte: since } } },
-        { $group: { _id: '$kind', count: { $sum: 1 }, amount: { $sum: '$amount' }, fees: { $sum: '$fee' } } },
+        { $match: done },
+        { $group: { _id: '$kind', count: { $sum: 1 }, amount: { $sum: '$amount' }, fees: { $sum: '$fee' }, cost: { $sum: { $ifNull: ['$mpesaCost', 0] } }, people: { $addToSet: '$user' } } },
+        { $project: { count: 1, amount: 1, fees: 1, cost: 1, people: { $size: '$people' } } },
       ]),
+      MoneyTxn.aggregate([
+        { $match: { ...done, completedAt: { $gte: days && days <= 90 ? since : new Date(Date.now() - 30 * DAY) } } },
+        { $group: { _id: { day: { $dateToString: { format: '%Y-%m-%d', date: '$completedAt', timezone: 'Africa/Nairobi' } }, kind: '$kind' }, amount: { $sum: '$amount' }, fees: { $sum: '$fee' }, cost: { $sum: { $ifNull: ['$mpesaCost', 0] } }, count: { $sum: 1 } } },
+        { $sort: { '_id.day': -1 } },
+      ]),
+      MoneyTxn.find({ ...done, kind: { $in: ['withdrawal', 'group_withdrawal', 'commission_withdrawal'] } }, 'amount fee mpesaCost').limit(50_000).lean(),
+      MoneyAccount.find({ _id: /^user:/, balance: { $gt: 0 } }).sort({ balance: -1 }).limit(10).lean(),
+      MoneyAccount.find({ _id: /^item:/, balance: { $gt: 0 } }).sort({ balance: -1 }).limit(10).lean(),
+      MoneyTxn.findOne({ chargesPaidFunds: { $ne: null } }, 'chargesPaidFunds completedAt').sort({ completedAt: -1 }).lean(),
       serviceHealth().catch((e) => ({ error: e.message })),
+      Wallet.countDocuments({ createdAt: { $gte: since } }),
     ]);
-    const inWallets = userTotal[0]?.n || 0;
-    const by = Object.fromEntries(last30.map((r) => [r._id, r]));
+    const by = Object.fromEntries(byKind.map((r) => [r._id, r]));
+    const zero = { count: 0, amount: 0, fees: 0, cost: 0, people: 0 };
+    const k = (name) => by[name] || zero;
+
+    // Income vs M-Pesa's charges: commission comes only from withdrawals (users' and groups').
+    const earned = k('withdrawal').fees + k('group_withdrawal').fees;
+    const payoutCost = k('withdrawal').cost + k('group_withdrawal').cost + k('commission_withdrawal').cost;
+    const topupCost = k('topup').cost + k('contribution').cost;
+    // By withdrawal size: where the fee doesn't cover M-Pesa's charge.
+    const edges = [0, 100, 500, 1000, 2500, 5000, 10000, 20000, 50000, Infinity];
+    const bands = edges.slice(0, -1).map((lo, i) => ({ from: lo, to: edges[i + 1], count: 0, amount: 0, fees: 0, cost: 0, losing: 0 }));
+    for (const p of payouts) {
+      const b = bands.find((x) => p.amount >= x.from && p.amount < x.to);
+      const cost = p.mpesaCost ?? mpesaCostOf(p.amount, s.payoutCosts, DEFAULT_PAYOUT_COSTS);
+      b.count++;
+      b.amount += p.amount;
+      b.fees += p.fee || 0;
+      b.cost += cost;
+      if ((p.fee || 0) < cost) b.losing++;
+    }
+
+    // Names for the biggest wallets and group pots.
+    const userIds = topWallets.map((a) => a._id.slice(5));
+    const itemIds = topPots.map((a) => a._id.slice(5));
+    const [walletNames, items] = await Promise.all([
+      Wallet.find({ user: { $in: userIds } }, 'user fullName phone').lean(),
+      GroupItem.find({ _id: { $in: itemIds } }, 'title type conversation status').populate('conversation', 'name').lean(),
+    ]);
+    const wn = new Map(walletNames.map((w) => [String(w.user), w]));
+    const itemMap = new Map(items.map((i) => [String(i._id), i]));
+    const dayMap = new Map();
+    for (const r of daily) {
+      const d = dayMap.get(r._id.day) || { day: r._id.day, topups: 0, sends: 0, withdrawals: 0, contributions: 0, groupPayouts: 0, fees: 0, cost: 0, count: 0 };
+      const key = { topup: 'topups', send: 'sends', withdrawal: 'withdrawals', contribution: 'contributions', group_withdrawal: 'groupPayouts', group_send: 'groupPayouts' }[r._id.kind];
+      if (key) d[key] += r.amount;
+      d.fees += r.fees;
+      d.cost += r.cost;
+      d.count += r.count;
+      dayMap.set(r._id.day, d);
+    }
+
     res.json({
+      days,
       wallets,
+      fundedWallets: userTotal[0]?.funded || 0,
+      newWallets,
       balances: {
-        inWallets, // customers' money
+        inWallets: userTotal[0]?.n || 0, // customers' money
+        inGroupPots: potTotal[0]?.n || 0, // groups' money
         commission, // ChatApp's
         onTheWay: hold, // payouts waiting for M-Pesa
-        // Everything above sits in the paybill: what M-Pesa should report (LED-04)
-        expectedAtMpesa: -external,
+        expectedAtMpesa: -external, // everything above sits in the paybill (LED-04)
       },
       mpesaBalance: lastBalance ? { at: lastBalance.updatedAt, status: lastBalance.status, balances: lastBalance.balances, desc: lastBalance.desc } : null,
+      chargesAccount: charges ? { balance: charges.chargesPaidFunds, at: charges.completedAt } : null,
       needsReview: review,
       processing,
-      last30: {
-        topups: by.topup || { count: 0, amount: 0 },
-        sends: by.send || { count: 0, amount: 0 },
-        withdrawals: by.withdrawal || { count: 0, amount: 0, fees: 0 },
-        commissionWithdrawals: by.commission_withdrawal || { count: 0, amount: 0 },
+      failed,
+      period: {
+        topups: k('topup'),
+        sends: k('send'),
+        withdrawals: k('withdrawal'),
+        contributions: k('contribution'),
+        groupWithdrawals: k('group_withdrawal'),
+        groupSends: k('group_send'),
+        groupRefunds: k('group_refund'),
+        commissionWithdrawals: k('commission_withdrawal'),
       },
-      settings: s,
+      profit: { earned, payoutCost, topupCost, net: earned - payoutCost - topupCost, losingPayouts: bands.reduce((n, b) => n + b.losing, 0) },
+      bands: bands.filter((b) => b.count).map((b) => ({ ...b, to: Number.isFinite(b.to) ? b.to : null })),
+      daily: [...dayMap.values()],
+      topWallets: topWallets.map((a) => ({ user: a._id.slice(5), name: wn.get(a._id.slice(5))?.fullName || 'Deleted', phone: wn.get(a._id.slice(5))?.phone || '', balance: a.balance })),
+      topPots: topPots.map((a) => {
+        const i = itemMap.get(a._id.slice(5));
+        return { item: a._id.slice(5), title: i?.title || '?', type: i?.type, status: i?.status, group: i?.conversation ? { id: String(i.conversation._id), name: i.conversation.name } : null, balance: a.balance };
+      }),
+      settings: { ...s, feeMode: feeMode(s), withdrawFees: feeTable(s), payoutCosts: s.payoutCosts?.length ? s.payoutCosts : DEFAULT_PAYOUT_COSTS, topupCosts: s.topupCosts || [] },
       service: health,
     });
   })
@@ -135,14 +212,25 @@ router.post(
 );
 
 const settingsSchema = z.object({
+  feeMode: z.enum(['table', 'percent']),
+  // The percentage rule
   feeRate: z.number().min(0).max(0.1), // up to 10%
   feeMin: z.number().int().min(0).max(1000),
   feeFreeBelow: z.number().int().min(0).max(100_000),
+  // The withdrawal fee table: ranges in increasing order, fees that never go down.
+  withdrawFees: z
+    .array(z.object({ upTo: z.number().int().min(1).max(10_000_000), fee: z.number().int().min(0).max(10_000) }))
+    .min(1)
+    .max(30)
+    .refine((t) => t.every((b, i) => i === 0 || (b.upTo > t[i - 1].upTo && b.fee >= t[i - 1].fee)), 'Ranges must go up, and a bigger amount can’t have a smaller fee'),
   topupMax: z.number().int().min(10).max(250_000),
   sendMax: z.number().int().min(1).max(250_000),
   sendDailyMax: z.number().int().min(1).max(1_000_000),
   withdrawMax: z.number().int().min(10).max(250_000),
   withdrawDailyMax: z.number().int().min(10).max(1_000_000),
+  // M-Pesa's charges to ChatApp by amount band (the admin sets the paybill's real tariff)
+  payoutCosts: z.array(z.object({ upTo: z.number().int().min(1).max(10_000_000), fee: z.number().min(0).max(10_000) })).max(30).optional(),
+  topupCosts: z.array(z.object({ upTo: z.number().int().min(1).max(10_000_000), fee: z.number().min(0).max(10_000) })).max(30).optional(),
 });
 
 router.put(
@@ -152,7 +240,7 @@ router.put(
     await confirmPassword(req.userId, req.body.password);
     await MoneySettings.updateOne({ _id: 'main' }, { $set: { ...body, updatedBy: req.userId } }, { upsert: true });
     forgetSettings();
-    await logAction(req.userId, 'money.settings', { details: `fee ${(body.feeRate * 100).toFixed(2)}% (min KES ${body.feeMin}, free below KES ${body.feeFreeBelow})` });
+    await logAction(req.userId, 'money.settings', { details: body.feeMode === 'percent' ? `withdrawal fee ${(body.feeRate * 100).toFixed(2)}% (min KES ${body.feeMin}, free below KES ${body.feeFreeBelow})` : `withdrawal fee table: ${body.withdrawFees.map((b) => `≤${b.upTo}:${b.fee}`).join(' ')}` });
     res.json({ settings: await settings() });
   })
 );
