@@ -9,8 +9,10 @@ import { logAction } from '../staff.js';
 import { ACCOUNTS, balanceOf, verifyLedger } from './ledger.js';
 import { MoneyAccount, MoneySettings, MoneyTxn, MpesaBalance, Wallet } from './models.js';
 import { MpesaServiceError, requestBalance, requestStatus, serviceHealth } from './mpesa.js';
-import { DEFAULT_PAYOUT_COSTS, PAYOUT_KINDS, feeMode, feeTable, forgetSettings, mpesaCostOf, resolvePayout, settings, withdrawCommission } from './service.js';
+import { DEFAULT_PAYOUT_COSTS, PAYOUT_KINDS, commissionTable, coverTable, feeMode, fixedFeeTable, forgetSettings, mpesaCostOf, payoutCostTable, resolvePayout, settings, statementMonths, withdrawCommission } from './service.js';
 import { GroupItem } from '../groups/models.js';
+import { adminReport } from './reports.js';
+import { StatementLog } from './statements.js';
 
 // Admin page → Money (mounted under /api/admin/money, behind the admins-only check): what's held,
 // ChatApp's commission and withdrawing it, every transaction, fees and limits, the ledger check
@@ -62,10 +64,17 @@ const txnOut = (t, names) => ({
 router.get(
   '/summary',
   handle(async (req, res) => {
-    const DAY = 24 * 3600 * 1000;
     const days = [1, 7, 30, 90, 365, 0].includes(Number(req.query.days)) ? Number(req.query.days) : 30;
     const since = days ? new Date(Date.now() - days * DAY) : new Date(0);
-    const done = { status: 'completed', completedAt: { $gte: since } };
+    res.json({ days, ...(await summarize(since, new Date(Date.now() + 60_000), { dailyAll: days === 0 || days > 90 ? false : true })) });
+  })
+);
+
+const DAY = 24 * 3600 * 1000;
+
+/** The money summary for completed transactions in [since, until) (the Money tab and reports). */
+export async function summarize(since, until, { dailyAll = true } = {}) {
+    const done = { status: 'completed', completedAt: { $gte: since, $lt: until } };
     const s = await settings();
     const [wallets, userTotal, potTotal, commission, hold, external, review, processing, failed, lastBalance, byKind, daily, payouts, topWallets, topPots, charges, health, newWallets] = await Promise.all([
       Wallet.countDocuments({ status: 'active' }),
@@ -76,7 +85,7 @@ router.get(
       balanceOf(ACCOUNTS.mpesa),
       MoneyTxn.countDocuments({ status: 'review' }),
       MoneyTxn.countDocuments({ status: 'processing' }),
-      MoneyTxn.countDocuments({ status: 'failed', updatedAt: { $gte: since } }),
+      MoneyTxn.countDocuments({ status: 'failed', updatedAt: { $gte: since, $lt: until } }),
       MpesaBalance.findOne({ status: { $exists: true } }).sort({ updatedAt: -1 }).lean(),
       MoneyTxn.aggregate([
         { $match: done },
@@ -84,7 +93,7 @@ router.get(
         { $project: { count: 1, amount: 1, fees: 1, cost: 1, people: { $size: '$people' } } },
       ]),
       MoneyTxn.aggregate([
-        { $match: { ...done, completedAt: { $gte: days && days <= 90 ? since : new Date(Date.now() - 30 * DAY) } } },
+        { $match: { ...done, completedAt: { $gte: dailyAll ? since : new Date(Math.max(since.getTime(), until.getTime() - 30 * DAY)), $lt: until } } },
         { $group: { _id: { day: { $dateToString: { format: '%Y-%m-%d', date: '$completedAt', timezone: 'Africa/Nairobi' } }, kind: '$kind' }, amount: { $sum: '$amount' }, fees: { $sum: '$fee' }, cost: { $sum: { $ifNull: ['$mpesaCost', 0] } }, count: { $sum: 1 } } },
         { $sort: { '_id.day': -1 } },
       ]),
@@ -93,7 +102,7 @@ router.get(
       MoneyAccount.find({ _id: /^item:/, balance: { $gt: 0 } }).sort({ balance: -1 }).limit(10).lean(),
       MoneyTxn.findOne({ chargesPaidFunds: { $ne: null } }, 'chargesPaidFunds completedAt').sort({ completedAt: -1 }).lean(),
       serviceHealth().catch((e) => ({ error: e.message })),
-      Wallet.countDocuments({ createdAt: { $gte: since } }),
+      Wallet.countDocuments({ createdAt: { $gte: since, $lt: until } }),
     ]);
     const by = Object.fromEntries(byKind.map((r) => [r._id, r]));
     const zero = { count: 0, amount: 0, fees: 0, cost: 0, people: 0 };
@@ -136,8 +145,7 @@ router.get(
       dayMap.set(r._id.day, d);
     }
 
-    res.json({
-      days,
+    return {
       wallets,
       fundedWallets: userTotal[0]?.funded || 0,
       newWallets,
@@ -171,11 +179,10 @@ router.get(
         const i = itemMap.get(a._id.slice(5));
         return { item: a._id.slice(5), title: i?.title || '?', type: i?.type, status: i?.status, group: i?.conversation ? { id: String(i.conversation._id), name: i.conversation.name } : null, balance: a.balance };
       }),
-      settings: { ...s, feeMode: feeMode(s), withdrawFees: feeTable(s), payoutCosts: s.payoutCosts?.length ? s.payoutCosts : DEFAULT_PAYOUT_COSTS, topupCosts: s.topupCosts || [] },
+      settings: { ...s, feeMode: feeMode(s), withdrawFees: fixedFeeTable(s), commissionFees: commissionTable(s), coverBreakdown: coverTable(s, { merge: false }), payoutCosts: payoutCostTable(s), topupCosts: s.topupCosts || [], ...statementMonths(s) },
       service: health,
-    });
-  })
-);
+    };
+}
 
 router.get(
   '/transactions',
@@ -211,25 +218,37 @@ router.post(
   })
 );
 
+/**
+ * A table of ranges: each range bigger than the one before and (rising) its amount never smaller.
+ * Commissions may dip where M-Pesa's charge rises: what users pay is checked as a whole on save.
+ */
+const bands = (what, { rising = true } = {}) =>
+  z
+    .array(z.object({ upTo: z.number().int().min(1).max(10_000_000), fee: z.number().int().min(0).max(10_000) }))
+    .min(1)
+    .max(30)
+    .refine((t) => t.every((b, i) => i === 0 || (b.upTo > t[i - 1].upTo && (!rising || b.fee >= t[i - 1].fee))), rising ? `${what}: ranges must go up, and a bigger amount can’t have a smaller ${what}` : `${what}: each range must go higher than the one before`);
+
 const settingsSchema = z.object({
-  feeMode: z.enum(['table', 'percent']),
+  feeMode: z.enum(['cover', 'table', 'percent']),
   // The percentage rule
   feeRate: z.number().min(0).max(0.1), // up to 10%
   feeMin: z.number().int().min(0).max(1000),
   feeFreeBelow: z.number().int().min(0).max(100_000),
   // The withdrawal fee table: ranges in increasing order, fees that never go down.
-  withdrawFees: z
-    .array(z.object({ upTo: z.number().int().min(1).max(10_000_000), fee: z.number().int().min(0).max(10_000) }))
-    .min(1)
-    .max(30)
-    .refine((t) => t.every((b, i) => i === 0 || (b.upTo > t[i - 1].upTo && b.fee >= t[i - 1].fee)), 'Ranges must go up, and a bigger amount can’t have a smaller fee'),
+  withdrawFees: bands('fee'),
+  // The 'cover' rule: ChatApp's commission per range, added to M-Pesa's charge (payoutCosts).
+  commissionFees: bands('commission', { rising: false }).optional(),
+  // How far back statements can go (months)
+  statementMonths: z.number().int().min(1).max(24),
+  groupStatementMonths: z.number().int().min(1).max(24),
   topupMax: z.number().int().min(10).max(250_000),
   sendMax: z.number().int().min(1).max(250_000),
   sendDailyMax: z.number().int().min(1).max(1_000_000),
   withdrawMax: z.number().int().min(10).max(250_000),
   withdrawDailyMax: z.number().int().min(10).max(1_000_000),
   // M-Pesa's charges to ChatApp by amount band (the admin sets the paybill's real tariff)
-  payoutCosts: z.array(z.object({ upTo: z.number().int().min(1).max(10_000_000), fee: z.number().min(0).max(10_000) })).max(30).optional(),
+  payoutCosts: bands('M-Pesa charge').optional(),
   topupCosts: z.array(z.object({ upTo: z.number().int().min(1).max(10_000_000), fee: z.number().min(0).max(10_000) })).max(30).optional(),
 });
 
@@ -237,11 +256,43 @@ router.put(
   '/settings',
   handle(async (req, res) => {
     const body = settingsSchema.parse(req.body);
+    if (body.feeMode === 'cover') {
+      // What users would pay: a bigger withdrawal must never pay less than a smaller one.
+      const t = coverTable(body, { merge: false });
+      const dip = t.findIndex((r, i) => i && r.fee < t[i - 1].fee);
+      if (dip > 0) throw new HttpError(400, `With these tables a withdrawal of KES ${(t[dip - 1].upTo + 1).toLocaleString()} would pay KES ${t[dip].fee}, less than KES ${t[dip - 1].fee} for KES ${t[dip - 1].upTo.toLocaleString()}. Raise that commission.`);
+    }
     await confirmPassword(req.userId, req.body.password);
     await MoneySettings.updateOne({ _id: 'main' }, { $set: { ...body, updatedBy: req.userId } }, { upsert: true });
     forgetSettings();
-    await logAction(req.userId, 'money.settings', { details: body.feeMode === 'percent' ? `withdrawal fee ${(body.feeRate * 100).toFixed(2)}% (min KES ${body.feeMin}, free below KES ${body.feeFreeBelow})` : `withdrawal fee table: ${body.withdrawFees.map((b) => `≤${b.upTo}:${b.fee}`).join(' ')}` });
+    const t = (list) => (list || []).map((b) => `≤${b.upTo}:${b.fee}`).join(' ');
+    const rule = { percent: `${(body.feeRate * 100).toFixed(2)}% (min KES ${body.feeMin}, free below KES ${body.feeFreeBelow})`, table: `fixed table ${t(body.withdrawFees)}`, cover: `M-Pesa charge + commission ${t(body.commissionFees)}` }[body.feeMode];
+    await logAction(req.userId, 'money.settings', { details: `withdrawal fee: ${rule} · M-Pesa charges ${t(body.payoutCosts)} · statements ${body.statementMonths}/${body.groupStatementMonths} months` });
     res.json({ settings: await settings() });
+  })
+);
+
+/** A report for any period: ?type=summary|transactions|groups&format=pdf|csv&from=&to= (YYYY-MM-DD). */
+router.get(
+  '/report',
+  handle(async (req, res) => {
+    const r = await adminReport(req.query, { summarize });
+    await logAction(req.userId, 'money.report', { details: r.name });
+    res.set({ 'Content-Type': r.type, 'Content-Disposition': `attachment; filename="${r.name}"`, 'Cache-Control': 'no-store', 'X-Filename': r.name, 'Access-Control-Expose-Headers': 'X-Filename' });
+    res.send(r.body);
+  })
+);
+
+/** Is this statement genuine? (people quote the reference printed on it) */
+router.get(
+  '/statements/:ref',
+  handle(async (req, res) => {
+    const s = await StatementLog.findOne({ ref: String(req.params.ref).trim().toUpperCase() }).populate('group', 'name').lean();
+    if (!s) throw new HttpError(404, 'No statement has that reference');
+    const names = await namesFor([s.user]);
+    res.json({
+      statement: { ref: s.ref, kind: s.kind, by: names.get(String(s.user)) || 'Deleted account', group: s.group?.name || null, from: s.from, to: s.to, rows: s.rows, opening: s.opening, closing: s.closing, emailedTo: s.emailedTo || null, sha256: s.sha256, at: s.createdAt },
+    });
   })
 );
 

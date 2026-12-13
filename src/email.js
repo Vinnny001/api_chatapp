@@ -8,7 +8,7 @@
 
 const BREVO_URL = 'https://api.brevo.com/v3/smtp/email';
 
-export async function sendEmail({ to, subject, text, html }) {
+export async function sendEmail({ to, subject, text, html, attachments }) {
   const key = process.env.BREVO_API_KEY;
   if (!key) {
     console.warn(`[email] BREVO_API_KEY not set, not sent. To: ${to} | ${subject}\n${text}`);
@@ -23,8 +23,10 @@ export async function sendEmail({ to, subject, text, html }) {
       subject,
       textContent: text,
       htmlContent: html,
+      // [{ filename, content: Buffer }] (a statement PDF)
+      ...(attachments?.length && { attachment: attachments.map((a) => ({ name: a.filename, content: a.content.toString('base64') })) }),
     }),
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(attachments?.length ? 30000 : 15000),
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => '');

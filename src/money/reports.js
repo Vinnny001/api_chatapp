@@ -1,0 +1,267 @@
+import { Conversation, User } from '#shared';
+import { HttpError } from '../middleware/errors.js';
+import { GroupFinance, GroupItem } from '../groups/models.js';
+import { MoneyAccount, MoneyTxn, Wallet } from './models.js';
+import { renderPdf } from './pdf.js';
+import { kes, parseRange } from './statements.js';
+
+// Admin reports (Admin → Money → Reports), for any period, as PDF or CSV (spreadsheets):
+//   summary       totals, income against M-Pesa's charges, by withdrawal size, by day
+//   transactions  every money transaction started in the period
+//   groups        every group with payments: state, pot, money in and out in the period
+
+const MAX_PDF_ROWS = 5000;
+const MAX_CSV_ROWS = 100_000;
+export const REPORT_TYPES = ['summary', 'transactions', 'groups'];
+
+const KIND = {
+  topup: 'Top-up',
+  send: 'Send',
+  withdrawal: 'Withdrawal',
+  commission_withdrawal: 'Commission withdrawal',
+  contribution: 'Group contribution',
+  group_withdrawal: 'Group payout (M-Pesa)',
+  group_send: 'Group send (wallet)',
+  group_refund: 'Group refund',
+};
+const STATE = { off: 'Off', member_vote: 'Members voting', platform_review: 'Waiting for review', active_locked: 'On (roles pending)', active: 'On', rejected: 'Rejected' };
+const fmtTime = (d) => (d ? new Date(d).toLocaleString('en-KE', { timeZone: 'Africa/Nairobi', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '');
+const iso = (d) => (d ? new Date(d).toISOString() : '');
+const fmtDay = (d) => new Date(d).toLocaleDateString('en-KE', { timeZone: 'Africa/Nairobi', day: 'numeric', month: 'short', year: 'numeric' });
+
+const cell = (v) => {
+  const s = String(v ?? '');
+  // (a leading = + - @ would run as a formula in a spreadsheet)
+  const safe = /^[=+\-@]/.test(s) && !/^-?\d/.test(s) ? `'${s}` : s;
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+};
+const csv = (header, rows) => '﻿' + [header, ...rows].map((r) => r.map(cell).join(',')).join('\r\n') + '\r\n';
+
+async function nameMap(ids) {
+  const list = [...new Set(ids.filter(Boolean).map(String))];
+  const [users, wallets] = await Promise.all([User.find({ _id: { $in: list } }, 'name').lean(), Wallet.find({ user: { $in: list } }, 'user fullName').lean()]);
+  const w = new Map(wallets.map((x) => [String(x.user), x.fullName]));
+  return new Map(users.map((u) => [String(u._id), w.get(String(u._id)) || u.name]));
+}
+
+/** → { body: Buffer|string, name, type } */
+export async function adminReport(q, { summarize }) {
+  const type = REPORT_TYPES.includes(q.type) ? q.type : null;
+  if (!type) throw new HttpError(400, 'Choose a report');
+  const format = q.format === 'csv' ? 'csv' : 'pdf';
+  const { from, to, fromDay, toDay } = parseRange(q.from, q.to, 0);
+  const period = `${fmtDay(from)} to ${fmtDay(new Date(to - 1))}`;
+  const name = `ChatApp-${type}-${fromDay}-to-${toDay}.${format}`;
+  const made = `Made on ${fmtTime(new Date())} (Kenya time)`;
+  const out = (body) => ({ body, name, type: format === 'csv' ? 'text/csv; charset=utf-8' : 'application/pdf' });
+
+  if (type === 'summary') {
+    const s = await summarize(from, to, { dailyAll: true });
+    const p = s.period;
+    const kinds = [
+      ['Top-ups', p.topups],
+      ['Sends between people', p.sends],
+      ['Withdrawals', p.withdrawals],
+      ['Group contributions', p.contributions],
+      ['Group payouts (M-Pesa)', p.groupWithdrawals],
+      ['Group sends (wallet)', p.groupSends],
+      ['Group refunds', p.groupRefunds],
+      ['Commission withdrawals', p.commissionWithdrawals],
+    ];
+    const bandLabel = (b) => (b.to ? `${kes(b.from)} to ${kes(b.to - 1)}` : `${kes(b.from)} and above`);
+    if (format === 'csv') {
+      const rows = [
+        ['Section', 'Item', 'Count', 'Amount (KES)', 'Fees (KES)', 'M-Pesa charges (KES)', 'People'],
+        ...kinds.map(([k, v]) => ['Activity', k, v.count, v.amount, v.fees, v.cost, v.people]),
+        ['Income', 'Commission earned', '', s.profit.earned, '', '', ''],
+        ['Income', 'M-Pesa charges on payouts', '', s.profit.payoutCost, '', '', ''],
+        ['Income', 'M-Pesa charges on top-ups', '', s.profit.topupCost, '', '', ''],
+        ['Income', 'Net', '', s.profit.net, '', '', ''],
+        ['Held now', 'In wallets', '', s.balances.inWallets, '', '', ''],
+        ['Held now', 'In group pots', '', s.balances.inGroupPots, '', '', ''],
+        ['Held now', 'ChatApp commission', '', s.balances.commission, '', '', ''],
+        ['Held now', 'Payouts on their way', '', s.balances.onTheWay, '', '', ''],
+        ['Held now', 'Should be at M-Pesa', '', s.balances.expectedAtMpesa, '', '', ''],
+        ...s.bands.map((b) => ['By withdrawal size', bandLabel(b), b.count, b.amount, b.fees, b.cost, '']),
+        ...s.daily.map((d) => ['By day', d.day, d.count, d.topups + d.sends + d.withdrawals + d.contributions + d.groupPayouts, d.fees, d.cost, '']),
+      ];
+      return out(csv(rows[0], rows.slice(1)));
+    }
+    return out(
+      await renderPdf({
+        title: 'Money report',
+        subtitle: period,
+        info: [
+          ['Wallets (active)', String(s.wallets)],
+          ['New wallets in the period', String(s.newWallets)],
+          ['Commission earned', `KES ${kes(s.profit.earned)}`],
+          ['Net after M-Pesa charges', `KES ${kes(s.profit.net)}`],
+        ],
+        blocks: [
+          {
+            heading: 'Activity',
+            table: {
+              columns: [{ label: 'What', width: 2.4 }, { label: 'Count', width: 0.8, align: 'right' }, { label: 'Amount (KES)', width: 1.3, align: 'right' }, { label: 'Fees', width: 1, align: 'right' }, { label: 'M-Pesa charges', width: 1.1, align: 'right' }, { label: 'People', width: 0.8, align: 'right' }],
+              rows: kinds.map(([k, v]) => [k, String(v.count), kes(v.amount), kes(v.fees), kes(v.cost), String(v.people)]),
+            },
+          },
+          {
+            heading: 'Income and M-Pesa charges',
+            kv: [
+              ['Commission earned (withdrawal fees)', `KES ${kes(s.profit.earned)}`],
+              ['M-Pesa charges on payouts (estimate)', `KES ${kes(s.profit.payoutCost)}`],
+              ['M-Pesa charges on top-ups and contributions (estimate)', `KES ${kes(s.profit.topupCost)}`],
+              ['Net', `KES ${kes(s.profit.net)}`, true],
+              ['Payouts where the fee didn’t cover M-Pesa’s charge', String(s.profit.losingPayouts)],
+            ],
+          },
+          {
+            heading: 'Money held now',
+            kv: [
+              ['In people’s wallets', `KES ${kes(s.balances.inWallets)}`],
+              ['In group pots', `KES ${kes(s.balances.inGroupPots)}`],
+              ['ChatApp commission', `KES ${kes(s.balances.commission)}`],
+              ['Payouts on their way', `KES ${kes(s.balances.onTheWay)}`],
+              ['Should be at M-Pesa', `KES ${kes(s.balances.expectedAtMpesa)}`, true],
+            ],
+          },
+          {
+            heading: 'By withdrawal size',
+            table: {
+              columns: [{ label: 'Amount (KES)', width: 1.8 }, { label: 'Count', width: 0.8, align: 'right' }, { label: 'Withdrawn', width: 1.2, align: 'right' }, { label: 'Fees', width: 1, align: 'right' }, { label: 'M-Pesa', width: 1, align: 'right' }, { label: 'Net', width: 1, align: 'right' }, { label: 'Losing', width: 0.8, align: 'right' }],
+              rows: s.bands.map((b) => [bandLabel(b), String(b.count), kes(b.amount), kes(b.fees), kes(b.cost), kes(b.fees - b.cost), String(b.losing)]),
+              empty: 'No withdrawals in this period.',
+            },
+          },
+          {
+            heading: 'By day',
+            table: {
+              columns: [{ label: 'Day', width: 1.2 }, { label: 'Top-ups', width: 1, align: 'right' }, { label: 'Sends', width: 1, align: 'right' }, { label: 'Withdrawals', width: 1.1, align: 'right' }, { label: 'Contributions', width: 1.1, align: 'right' }, { label: 'Group payouts', width: 1.1, align: 'right' }, { label: 'Fees', width: 0.8, align: 'right' }, { label: 'M-Pesa', width: 0.8, align: 'right' }],
+              rows: s.daily.map((d) => [d.day, kes(d.topups), kes(d.sends), kes(d.withdrawals), kes(d.contributions), kes(d.groupPayouts), kes(d.fees), kes(d.cost)]),
+            },
+          },
+          { text: 'Completed transactions only. M-Pesa charges are estimates from the charges tables in the money settings, or the amounts recorded when each payout was made. “Money held now” is today’s position, not the end of the period.' },
+        ],
+        footer: `ChatApp money report · ${period} · ${made}`,
+      })
+    );
+  }
+
+  if (type === 'transactions') {
+    const max = format === 'csv' ? MAX_CSV_ROWS : MAX_PDF_ROWS;
+    const list = await MoneyTxn.find({ createdAt: { $gte: from, $lt: to } }).sort({ createdAt: 1 }).limit(max + 1).lean();
+    if (list.length > max) throw new HttpError(400, `More than ${max.toLocaleString()} transactions: choose a shorter period${format === 'pdf' ? ' or CSV' : ''}.`);
+    const [names, groups] = await Promise.all([nameMap(list.flatMap((t) => [t.user, t.toUser])), Conversation.find({ _id: { $in: [...new Set(list.map((t) => t.group).filter(Boolean).map(String))] } }, 'name').lean()]);
+    const g = new Map(groups.map((x) => [String(x._id), x.name]));
+    const n = (id) => (id ? names.get(String(id)) || 'Deleted account' : '');
+    if (format === 'csv') {
+      return out(
+        csv(
+          ['Created', 'Completed', 'ID', 'Kind', 'Status', 'Amount', 'Fee', 'M-Pesa charge', 'By', 'To', 'Phone', 'Group', 'Receipt', 'Note', 'M-Pesa result'],
+          list.map((t) => [iso(t.createdAt), iso(t.completedAt), String(t._id), KIND[t.kind] || t.kind, t.status, t.amount, t.fee || 0, t.mpesaCost ?? '', n(t.user), n(t.toUser), t.phone || '', g.get(String(t.group)) || '', t.receipt || '', t.note || '', t.resultDesc || ''])
+        )
+      );
+    }
+    const done = list.filter((t) => t.status === 'completed');
+    return out(
+      await renderPdf({
+        title: 'Transactions report',
+        subtitle: period,
+        info: [
+          ['Transactions', String(list.length)],
+          ['Completed', String(done.length)],
+          ['Amount completed', `KES ${kes(done.reduce((s, t) => s + t.amount, 0))}`],
+          ['Fees completed', `KES ${kes(done.reduce((s, t) => s + (t.fee || 0), 0))}`],
+        ],
+        blocks: [
+          {
+            heading: 'Transactions',
+            table: {
+              columns: [{ label: 'Created', width: 1.25 }, { label: 'Kind', width: 1.2 }, { label: 'Status', width: 0.9 }, { label: 'By / to', width: 2 }, { label: 'Receipt', width: 1.1 }, { label: 'Amount', width: 0.95, align: 'right' }, { label: 'Fee', width: 0.65, align: 'right' }],
+              rows: list.map((t) => [
+                fmtTime(t.createdAt),
+                KIND[t.kind] || t.kind,
+                t.status,
+                [n(t.user), t.toUser && String(t.toUser) !== String(t.user) ? `→ ${n(t.toUser)}` : '', t.phone ? `→ ${t.phone}` : '', t.group ? `(${g.get(String(t.group)) || 'group'})` : ''].filter(Boolean).join(' '),
+                t.receipt || '',
+                kes(t.amount),
+                t.fee ? kes(t.fee) : '',
+              ]),
+            },
+          },
+        ],
+        footer: `ChatApp transactions report · ${period} · ${made}`,
+      })
+    );
+  }
+
+  // groups
+  const fins = await GroupFinance.find({}).populate('conversation', 'name participants createdAt').lean();
+  const live = fins.filter((f) => f.conversation);
+  const convIds = live.map((f) => f.conversation._id);
+  const items = await GroupItem.find({ conversation: { $in: convIds } }, 'conversation status').lean();
+  const [pots, flows, names] = await Promise.all([
+    MoneyAccount.find({ _id: { $in: items.map((i) => `item:${i._id}`) } }, 'balance').lean(),
+    MoneyTxn.aggregate([
+      { $match: { group: { $in: convIds }, status: 'completed', completedAt: { $gte: from, $lt: to } } },
+      { $group: { _id: { g: '$group', k: '$kind' }, amount: { $sum: '$amount' }, fees: { $sum: '$fee' }, count: { $sum: 1 } } },
+    ]),
+    nameMap(live.flatMap((f) => [f.officiatingAdmin, f.treasurer])),
+  ]);
+  const potOf = new Map(pots.map((a) => [a._id.slice(5), a.balance]));
+  const rows = live
+    .map((f) => {
+      const id = String(f.conversation._id);
+      const mine = items.filter((i) => String(i.conversation) === id);
+      const flow = (k) => flows.find((x) => String(x._id.g) === id && x._id.k === k) || { amount: 0, fees: 0, count: 0 };
+      return {
+        name: f.conversation.name || 'Group',
+        members: f.conversation.participants?.length || 0,
+        state: STATE[f.state] || f.state,
+        admin: names.get(String(f.officiatingAdmin)) || '',
+        treasurer: names.get(String(f.treasurer)) || '',
+        signatories: (f.signatories || []).length,
+        items: mine.length,
+        active: mine.filter((i) => i.status === 'active').length,
+        pot: mine.reduce((s, i) => s + (potOf.get(String(i._id)) || 0), 0),
+        in: flow('contribution').amount,
+        out: flow('group_withdrawal').amount + flow('group_send').amount,
+        refunds: flow('group_refund').amount,
+        fees: flow('group_withdrawal').fees,
+      };
+    })
+    .sort((a, b) => b.pot - a.pot || b.in - a.in);
+  if (format === 'csv') {
+    return out(
+      csv(
+        ['Group', 'Members', 'Payments', 'Officiating admin', 'Treasurer', 'Signatories', 'Items', 'Active items', 'Pot now (KES)', 'Contributions in period', 'Paid out in period', 'Refunded in period', 'Fees in period'],
+        rows.map((r) => [r.name, r.members, r.state, r.admin, r.treasurer, r.signatories, r.items, r.active, r.pot, r.in, r.out, r.refunds, r.fees])
+      )
+    );
+  }
+  const sum = (k) => rows.reduce((s, r) => s + r[k], 0);
+  return out(
+    await renderPdf({
+      title: 'Groups report',
+      subtitle: period,
+      info: [
+        ['Groups with payments', String(rows.length)],
+        ['In group pots now', `KES ${kes(sum('pot'))}`],
+        ['Contributions in the period', `KES ${kes(sum('in'))}`],
+        ['Paid out in the period', `KES ${kes(sum('out'))}`],
+      ],
+      blocks: [
+        {
+          heading: 'Groups',
+          table: {
+            columns: [{ label: 'Group', width: 2 }, { label: 'Members', width: 0.8, align: 'right' }, { label: 'Payments', width: 1.2 }, { label: 'Treasurer', width: 1.4 }, { label: 'Pot now', width: 1, align: 'right' }, { label: 'In', width: 1, align: 'right' }, { label: 'Out', width: 1, align: 'right' }, { label: 'Refunds', width: 0.9, align: 'right' }],
+            rows: rows.map((r) => [r.name, String(r.members), r.state, r.treasurer || '-', kes(r.pot), kes(r.in), kes(r.out), kes(r.refunds)]),
+            totals: ['Totals', String(sum('members')), '', '', kes(sum('pot')), kes(sum('in')), kes(sum('out')), kes(sum('refunds'))],
+            empty: 'No group has payments yet.',
+          },
+        },
+      ],
+      footer: `ChatApp groups report · ${period} · ${made}`,
+    })
+  );
+}

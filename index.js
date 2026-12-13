@@ -3,7 +3,7 @@ import { createApp } from './src/app.js';
 import { startGroupCallSweeper } from './src/routes/groupCalls.js';
 import { startScheduler } from './src/routes/conversations.js';
 import { migrateMlsRetention } from './src/models/Mls.js';
-import { startPayoutDispatcher } from './src/money/service.js';
+import { startPayoutDispatcher, upgradeMoneySettings } from './src/money/service.js';
 import { fixWalletIndexes } from './src/money/models.js';
 import { startGroupFinanceSweeper } from './src/groups/finance.js';
 
@@ -15,6 +15,7 @@ startScheduler(); // scheduled messages
 startPayoutDispatcher(); // withdrawals waiting to reach the M-Pesa server
 startGroupFinanceSweeper(); // group votes, approvals, deadlines and refunds
 fixWalletIndexes().catch((e) => console.error('[wallets] index', e.message));
+upgradeMoneySettings().catch((e) => console.error('[money] settings', e.message));
 
 createApp().listen(config.port, () => {
   console.log(`[api] listening on http://localhost:${config.port}`);

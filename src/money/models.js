@@ -95,6 +95,9 @@ const ledgerEntrySchema = new mongoose.Schema(
 );
 ledgerEntrySchema.index({ from: 1, seq: 1 });
 ledgerEntrySchema.index({ to: 1, seq: 1 });
+// Statements: an account's entries by date.
+ledgerEntrySchema.index({ from: 1, at: 1 });
+ledgerEntrySchema.index({ to: 1, at: 1 });
 
 const ledgerHeadSchema = new mongoose.Schema({ _id: String, seq: { type: Number, default: 0 }, hash: { type: String, default: 'GENESIS' } }, { versionKey: false });
 
@@ -152,13 +155,19 @@ const moneySettingsSchema = new mongoose.Schema(
   {
     _id: { type: String, default: 'main' },
     // The withdrawal fee table ([{ upTo, fee }], like M-Pesa's). Empty: the built-in table
-    // (DEFAULT_WITHDRAW_FEES in service.js). feeRate/feeMin/feeFreeBelow: the old percentage rule, unused.
+    // (DEFAULT_WITHDRAW_FEES in service.js). feeRate/feeMin: the percentage rule. feeFreeBelow:
+    // withdrawals below it are free (the 'cover' and 'percent' rules).
     withdrawFees: { type: [{ _id: false, upTo: Number, fee: Number }], default: undefined },
-    // Which rule applies: 'table' (the ranges above) or 'percent' (feeRate, at least feeMin, free below feeFreeBelow).
-    feeMode: { type: String, enum: ['table', 'percent'], default: 'table' },
+    // Which rule applies: 'cover' (M-Pesa's charge from payoutCosts + commissionFees per range),
+    // 'table' (the fixed ranges above) or 'percent' (feeRate, at least feeMin, free below feeFreeBelow).
+    feeMode: { type: String, enum: ['cover', 'table', 'percent'], default: 'cover' },
+    commissionFees: { type: [{ _id: false, upTo: Number, fee: Number }], default: undefined }, // empty: DEFAULT_COMMISSIONS
+    // Statements: how many months back people (and group treasurers) can ask for.
+    statementMonths: { type: Number, default: 6 },
+    groupStatementMonths: { type: Number, default: 3 },
     feeRate: { type: Number, default: 0.015 },
     feeMin: { type: Number, default: 10 }, // at least KES 10
-    feeFreeBelow: { type: Number, default: 100 }, // withdrawals below KES 100 are free
+    feeFreeBelow: { type: Number, default: 101 }, // withdrawals up to KES 100 are free (M-Pesa charges nothing for them either)
     topupMax: { type: Number, default: 70_000 },
     sendMax: { type: Number, default: 70_000 }, // per transaction (WAL-11)
     sendDailyMax: { type: Number, default: 250_000 }, // per day
@@ -171,6 +180,7 @@ const moneySettingsSchema = new mongoose.Schema(
     payoutCosts: {
       type: [{ _id: false, upTo: Number, fee: Number }],
       default: () => [
+        { upTo: 100, fee: 0 },
         { upTo: 1500, fee: 5 },
         { upTo: 5000, fee: 9 },
         { upTo: 20000, fee: 11 },

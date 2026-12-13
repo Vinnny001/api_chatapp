@@ -29,6 +29,7 @@
     "livekit-server-sdk": "^2.19.1",
     "mongoose": "^8.15.2",
     "multer": "^2.4.0",
+    "pdfkit": "^0.17.2",
     "zod": "^3.25.76"
   },
   "devDependencies": {

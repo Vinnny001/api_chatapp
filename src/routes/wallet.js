@@ -6,6 +6,8 @@ import { clientIp } from '../devices.js';
 import { LEGAL } from '../money/legal.js';
 import { biometricChallenge, disableBiometric, enableBiometric, changePin, myTransactions, onMpesaResult, optIn, recipient, send, setDestination, settings, topUp, walletView, withdraw, withdrawalFee } from '../money/service.js';
 import { mpesaSecret } from '../money/mpesa.js';
+import { checkPin, requireWallet } from '../money/service.js';
+import { emailStatement, sendPdf, walletStatement } from '../money/statements.js';
 
 // The wallet (signed in): GET /api/wallet, opt-in, PIN, top-up, send, withdraw, history.
 // Money actions take an Idempotency-Key header (MNY-10): a retry never pays twice.
@@ -43,6 +45,17 @@ router.post('/withdraw', moneyLimit, handle(async (req, res) => res.status(201).
 // Fingerprint (BIO-*): turn on for this phone (PIN), off, and a one-time challenge to sign.
 router.put('/biometric', moneyLimit, handle(async (req, res) => res.json(req.body?.enable === false ? await disableBiometric(req.userId, req.body) : await enableBiometric(req.userId, req.body || {}))));
 router.post('/biometric/challenge', moneyLimit, handle(async (req, res) => res.json(await biometricChallenge(req.userId))));
+// Statements (PDF, made on the server from the ledger). Emailing one needs the PIN or fingerprint.
+router.get('/statement', moneyLimit, handle(async (req, res) => sendPdf(res, await walletStatement(req.userId, req.query))));
+router.post(
+  '/statement/email',
+  moneyLimit,
+  handle(async (req, res) => {
+    await checkPin(await requireWallet(req.userId, { withPin: true }), req.body?.pin);
+    const sentTo = await emailStatement(await walletStatement(req.userId, req.body || {}), req.body?.email);
+    res.json({ ok: true, sentTo });
+  })
+);
 router.get('/transactions', handle(async (req, res) => res.json(await myTransactions(req.userId, { before: req.query.before }))));
 
 export default router;

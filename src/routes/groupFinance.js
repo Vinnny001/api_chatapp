@@ -23,6 +23,8 @@ import {
   terminateItem,
 } from '../groups/finance.js';
 import { COUNTIES, myVerification, submitVerification } from '../groups/verification.js';
+import { checkPin, requireWallet } from '../money/service.js';
+import { emailStatement, groupStatement, sendPdf } from '../money/statements.js';
 
 // Group payments (signed in), mounted at /api/group-finance:
 //   GET  /active                       "n active" tags for the chat list
@@ -37,6 +39,8 @@ import { COUNTIES, myVerification, submitVerification } from '../groups/verifica
 //   POST /groups/:id/withdrawals       treasurer: a withdrawal or send
 //   POST /groups/:id/disputes          anyone in the group
 //   POST /groups/:id/history-requests  a later member asking for older history
+//   GET  /groups/:id/statement         treasurer: the group's statement (PDF) to share in the group
+//   POST /groups/:id/statement/email   treasurer: email it (PIN)
 //   POST /votes/:id/respond            allow | disallow | cancel
 //   POST /items/:id/accept             chama members
 //   POST /items/:id/contribute         members with payments on
@@ -99,6 +103,17 @@ router.post(
   })
 );
 router.post('/groups/:id/history-requests', moneyLimit, handle(async (req, res) => (await requestHistory(req.userId, req.params.id, req.body || {}), res.status(201).json({ ok: true }))));
+
+router.get('/groups/:id/statement', moneyLimit, handle(async (req, res) => sendPdf(res, await groupStatement(req.userId, await groupFor(req.params.id, req.userId), req.query))));
+router.post(
+  '/groups/:id/statement/email',
+  moneyLimit,
+  handle(async (req, res) => {
+    const conv = await groupFor(req.params.id, req.userId);
+    await checkPin(await requireWallet(req.userId, { withPin: true }), req.body?.pin);
+    res.json({ ok: true, sentTo: await emailStatement(await groupStatement(req.userId, conv, req.body || {}), req.body?.email) });
+  })
+);
 
 router.post('/votes/:id/respond', moneyLimit, handle(async (req, res) => res.json(await respondVote(req.userId, req.params.id, req.body?.response))));
 router.post('/items/:id/accept', moneyLimit, handle(async (req, res) => (await acceptChama(req.userId, req.params.id), res.json({ ok: true }))));

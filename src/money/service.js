@@ -34,24 +34,68 @@ export async function settings() {
 }
 export const forgetSettings = () => (cached = null);
 
-/** What M-Pesa charges ChatApp for moving `amount`, by the admin's charges table (an estimate). */
+/**
+ * What M-Pesa charges ChatApp for a B2C payout of `amount` (Daraja bulk payment tariff: free up
+ * to KES 100, then 5 / 9 / 11 / 13). Editable on the admin page when Safaricom changes it.
+ */
 export const DEFAULT_PAYOUT_COSTS = [
+  { upTo: 100, fee: 0 },
   { upTo: 1500, fee: 5 },
   { upTo: 5000, fee: 9 },
   { upTo: 20000, fee: 11 },
   { upTo: 250000, fee: 13 },
 ];
+const OLD_DEFAULT_PAYOUT_COSTS = '1500:5,5000:9,20000:11,250000:13';
+const bandsKey = (t) => (t || []).map((b) => `${b.upTo}:${b.fee}`).join(',');
+const sortBands = (t) => t.slice().sort((a, b) => a.upTo - b.upTo);
 export function mpesaCostOf(amount, bands, fallback = []) {
-  const list = (bands?.length ? bands : fallback).slice().sort((a, b) => a.upTo - b.upTo);
+  const list = sortBands(bands?.length ? bands : fallback);
   if (!list.length) return 0;
   return (list.find((b) => amount <= b.upTo) || list[list.length - 1]).fee;
 }
+export const payoutCostTable = (s) => sortBands(s.payoutCosts?.length ? s.payoutCosts : DEFAULT_PAYOUT_COSTS);
 
 /**
- * ChatApp's withdrawal fee table, like M-Pesa's: a fixed fee per amount range (upTo inclusive;
- * above the last range its fee applies). Free below KES 100. Kept well below M-Pesa's own
- * withdrawal charges to encourage withdrawing through ChatApp, and above what M-Pesa charges
- * ChatApp for the payout. Editable on the admin page.
+ * The default rule, 'cover': the fee is M-Pesa's charge for the payout plus ChatApp's commission
+ * for that range, so every withdrawal pays for itself whatever M-Pesa charges. These commissions
+ * give the same fees users already know (KES 1,000 → 5 to M-Pesa + 5 commission = 10).
+ */
+export const DEFAULT_COMMISSIONS = [
+  { upTo: 500, fee: 2 },
+  { upTo: 1000, fee: 5 },
+  { upTo: 1500, fee: 7 },
+  { upTo: 2500, fee: 6 },
+  { upTo: 5000, fee: 11 },
+  { upTo: 10000, fee: 14 },
+  { upTo: 20000, fee: 19 },
+  { upTo: 35000, fee: 22 },
+  { upTo: 50000, fee: 27 },
+  { upTo: 250000, fee: 32 },
+];
+export const commissionTable = (s) => sortBands(s.commissionFees?.length ? s.commissionFees : DEFAULT_COMMISSIONS);
+
+/**
+ * 'cover' as a plain fee table: every range edge of either table, each range's fee = M-Pesa's
+ * charge + the commission (0 below feeFreeBelow). Both only grow with the amount, so the sum does.
+ */
+export function coverTable(s, { merge = true } = {}) {
+  const costs = payoutCostTable(s);
+  const comm = commissionTable(s);
+  const free = s.feeFreeBelow ?? 101;
+  const edges = [...new Set([...costs.map((b) => b.upTo), ...comm.map((b) => b.upTo), ...(free > 1 ? [free - 1] : [])])].sort((a, b) => a - b);
+  const rows = edges.map((upTo) => {
+    const mpesa = mpesaCostOf(upTo, costs);
+    const commission = mpesaCostOf(upTo, comm);
+    return upTo < free ? { upTo, fee: 0, mpesa: 0, commission: 0 } : { upTo, fee: mpesa + commission, mpesa, commission };
+  });
+  if (!merge) return rows; // (the admin's breakdown)
+  // What users see: neighbouring ranges with the same fee become one, without the breakdown.
+  return rows.filter((r, i) => i === rows.length - 1 || rows[i + 1].fee !== r.fee).map(({ upTo, fee }) => ({ upTo, fee }));
+}
+
+/**
+ * The fixed table rule: ChatApp's own fee per amount range, like M-Pesa's (upTo inclusive;
+ * above the last range its fee applies). Editable on the admin page.
  */
 export const DEFAULT_WITHDRAW_FEES = [
   { upTo: 99, fee: 0 },
@@ -66,13 +110,35 @@ export const DEFAULT_WITHDRAW_FEES = [
   { upTo: 50000, fee: 40 },
   { upTo: 250000, fee: 45 },
 ];
-export const feeTable = (s) => (s.withdrawFees?.length ? s.withdrawFees : DEFAULT_WITHDRAW_FEES).slice().sort((x, y) => x.upTo - y.upTo);
+export const fixedFeeTable = (s) => sortBands(s.withdrawFees?.length ? s.withdrawFees : DEFAULT_WITHDRAW_FEES);
 
 /**
- * ChatApp's fee on a withdrawal of `amount`. The admin chooses the rule: 'table' (fixed fee per
- * amount range, the default) or 'percent' (free below feeFreeBelow, else feeRate, at least feeMin).
+ * ChatApp's fee on a withdrawal of `amount`. The admin chooses the rule: 'cover' (M-Pesa's
+ * charge + commission per range, the default), 'table' (a fixed fee per range) or 'percent'
+ * (free below feeFreeBelow, else feeRate, at least feeMin).
  */
-export const feeMode = (s) => (s.feeMode === 'percent' ? 'percent' : 'table');
+export const feeMode = (s) => (s.feeMode === 'percent' || s.feeMode === 'table' ? s.feeMode : 'cover');
+/** The fee per range users see (for 'cover' and 'table'). */
+export const feeTable = (s) => (feeMode(s) === 'cover' ? coverTable(s) : fixedFeeTable(s));
+
+/** How far back statements may go, in months (set on the admin page). */
+export const statementMonths = (s) => ({ statementMonths: s.statementMonths || 6, groupStatementMonths: s.groupStatementMonths || 3 });
+
+/** Settings saved before 'cover' existed and never changed by an admin move to it, with the real B2C tariff. */
+export async function upgradeMoneySettings() {
+  const s = await MoneySettings.findById('main').lean();
+  if (!s) return;
+  const $set = {};
+  if (s.feeMode === 'table' && !s.withdrawFees?.length) {
+    $set.feeMode = 'cover';
+    if (s.feeFreeBelow === 100) $set.feeFreeBelow = 101; // free up to KES 100, like M-Pesa's own free range
+  }
+  if (bandsKey(s.payoutCosts) === OLD_DEFAULT_PAYOUT_COSTS) $set.payoutCosts = DEFAULT_PAYOUT_COSTS;
+  if (Object.keys($set).length) {
+    await MoneySettings.updateOne({ _id: 'main' }, { $set });
+    forgetSettings();
+  }
+}
 export function withdrawalFee(amount, s) {
   if (!amount || amount <= 0) return 0;
   if (feeMode(s) === 'percent') return amount < s.feeFreeBelow ? 0 : Math.max(s.feeMin, Math.ceil(amount * s.feeRate));
@@ -259,8 +325,17 @@ export async function walletView(userId) {
   const fees =
     feeMode(s) === 'percent'
       ? { mode: 'percent', rate: s.feeRate, min: s.feeMin, freeBelow: s.feeFreeBelow }
-      : { mode: 'table', table, freeBelow: firstPaid < 0 ? 1e9 : firstPaid === 0 ? 1 : table[firstPaid - 1].upTo + 1 };
-  const limits = { topupMin: TOPUP_MIN, topupMax: s.topupMax, sendMax: s.sendMax, sendDailyMax: s.sendDailyMax, withdrawMin: WITHDRAW_MIN, withdrawMax: s.withdrawMax, withdrawDailyMax: s.withdrawDailyMax };
+      : { mode: 'table', table, includesMpesa: feeMode(s) === 'cover', freeBelow: firstPaid < 0 ? 1e9 : firstPaid === 0 ? 1 : table[firstPaid - 1].upTo + 1 };
+  const limits = {
+    topupMin: TOPUP_MIN,
+    topupMax: s.topupMax,
+    sendMax: s.sendMax,
+    sendDailyMax: s.sendDailyMax,
+    withdrawMin: WITHDRAW_MIN,
+    withdrawMax: s.withdrawMax,
+    withdrawDailyMax: s.withdrawDailyMax,
+    ...statementMonths(s),
+  };
   if (!w) {
     const user = await User.findById(userId, 'phone').lean();
     return { optedIn: false, phone: user?.phone || null, phoneEligible: !!kenyan(user?.phone), fees, limits };
