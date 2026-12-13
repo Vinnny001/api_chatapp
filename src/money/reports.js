@@ -1,6 +1,6 @@
 import { Conversation, User } from '#shared';
 import { HttpError } from '../middleware/errors.js';
-import { GroupFinance, GroupItem } from '../groups/models.js';
+import { Contribution, GroupFinance, GroupItem } from '../groups/models.js';
 import { MoneyAccount, MoneyTxn, Wallet } from './models.js';
 import { renderPdf } from './pdf.js';
 import { kes, parseRange } from './statements.js';
@@ -249,13 +249,20 @@ export async function adminReport(q, { summarize }) {
   const nm = (id) => (id ? names.get(String(id)) || 'Deleted account' : '');
   const filterText = `${GROUP_FILTERS[which].label}${search ? ` named “${search}”` : ''}`;
   const count = (k) => all.filter((r) => GROUP_FILTERS[k].keep(r)).length;
+  // Optional (?withTxns=1): each group's transactions in the period, every status.
+  const txns = q.withTxns === '1' ? await groupTransactions(rows, from, to, max) : null;
   if (format === 'csv') {
-    return out(
-      csv(
-        ['Group', 'Members', 'Created', 'Created by', 'Payments', 'Officiating admin', 'Treasurer', 'Signatories', 'Items', 'Active items', 'Pot now (KES)', 'Contributions in period', 'Paid out in period', 'Refunded in period', 'Fees in period'],
-        rows.map((r) => [r.name, r.members, iso(r.created), nm(r.creator), r.state, nm(r.officiating), nm(r.treasurer), r.signatories, r.items, r.active, r.pot, r.in, r.out, r.refunds, r.fees])
-      )
+    const groupsCsv = csv(
+      ['Group', 'Members', 'Created', 'Created by', 'Payments', 'Officiating admin', 'Treasurer', 'Signatories', 'Items', 'Active items', 'Pot now (KES)', 'Contributions in period', 'Paid out in period', 'Refunded in period', 'Fees in period'],
+      rows.map((r) => [r.name, r.members, iso(r.created), nm(r.creator), r.state, nm(r.officiating), nm(r.treasurer), r.signatories, r.items, r.active, r.pot, r.in, r.out, r.refunds, r.fees])
     );
+    if (!txns) return out(groupsCsv);
+    // (a second table under the first, after an empty line: spreadsheets open both)
+    const txCsv = csv(
+      ['Group', 'Date', 'Item', 'What', 'Who', 'ChatApp reference', 'M-Pesa receipt', 'In (KES)', 'Out (KES)', 'Fee (KES)', 'Status', 'Note'],
+      txns.list.map((t) => [t.group, iso(t.at), t.item, t.what, t.who, t.ref, t.receipt, t.in || '', t.out || '', t.fee || '', t.status, t.note])
+    ).replace(/^﻿/, '');
+    return out(`${groupsCsv}\r\nTRANSACTIONS\r\n${txCsv}`);
   }
   const sum = (k) => rows.reduce((s, r) => s + r[k], 0);
   return out(
@@ -279,10 +286,63 @@ export async function adminReport(q, { summarize }) {
           },
         },
         { text: 'Payments: On (and roles pending) = money can come in; In progress = members voting or waiting for ChatApp’s review; Off = never asked for, or turned down. Money roles are shown once a group has asked for payments.' },
+        ...(txns
+          ? [
+              { heading: 'Transactions by group', text: `Every group payment started in the period, any status. Groups without any are left out. Anonymous gifts show the giver’s name for ChatApp staff only, marked “anonymous”.${txns.list.length ? '' : ' None in this period.'}` },
+              ...rows
+                .filter((r) => txns.byGroup.has(r.id))
+                .map((r) => {
+                  const list = txns.byGroup.get(r.id);
+                  const done = list.filter((t) => t.done);
+                  return {
+                    heading: `${r.name} · ${list.length} transaction${list.length === 1 ? '' : 's'}`,
+                    table: {
+                      columns: [{ label: 'Date', width: 1.25 }, { label: 'Item', width: 1.15 }, { label: 'What / who', width: 2.2 }, { label: 'Ref / M-Pesa', width: 1.35 }, { label: 'In', width: 0.8, align: 'right' }, { label: 'Out', width: 0.8, align: 'right' }, { label: 'Status', width: 0.95 }],
+                      rows: list.map((t) => [fmtTime(t.at), t.item, [t.what, t.who].filter(Boolean).join('\n') + (t.note ? `\n“${t.note}”` : ''), [t.ref, t.receipt].filter(Boolean).join('\n'), t.in ? kes(t.in) : '', t.out ? kes(t.out) : '', t.status]),
+                      totals: ['Completed', '', '', '', kes(done.reduce((s, t) => s + t.in, 0)), kes(done.reduce((s, t) => s + t.out, 0)), ''],
+                    },
+                  };
+                }),
+            ]
+          : []),
       ],
       footer: `ChatApp groups report · ${period} · ${filterText} · ${made}`,
     })
   );
+}
+
+/**
+ * The groups' money transactions started in [from, to) (contributions, payouts, sends to wallets,
+ * refunds): → { list, byGroup: Map(groupId → list) }, oldest first within each group.
+ */
+async function groupTransactions(groups, from, to, max) {
+  const nameOfGroup = new Map(groups.map((g) => [g.id, g.name]));
+  const list = await MoneyTxn.find({ group: { $in: groups.map((g) => g.id) }, createdAt: { $gte: from, $lt: to } })
+    .sort({ group: 1, createdAt: 1 })
+    .limit(max + 1)
+    .lean();
+  if (list.length > max) throw new HttpError(400, `More than ${max.toLocaleString()} group transactions: choose a shorter period or fewer groups.`);
+  const [names, items, gifts] = await Promise.all([
+    nameMap(list.flatMap((t) => [t.user, t.toUser])),
+    GroupItem.find({ _id: { $in: [...new Set(list.map((t) => String(t.item)).filter(Boolean))] } }, 'title').lean(),
+    Contribution.find({ txn: { $in: list.filter((t) => t.kind === 'contribution').map((t) => t._id) } }, 'txn visibility').lean(),
+  ]);
+  const itemName = new Map(items.map((i) => [String(i._id), i.title]));
+  const hidden = new Set(gifts.filter((c) => c.visibility !== 'public').map((c) => String(c.txn)));
+  const n = (id) => (id ? names.get(String(id)) || 'Deleted account' : '');
+  const STATUS_WORD = { completed: 'Completed', pending: 'Waiting for M-Pesa', processing: 'On its way', failed: 'Failed', review: 'Being checked' };
+  const out = list.map((t) => {
+    const row = { group: nameOfGroup.get(String(t.group)) || 'Group', groupId: String(t.group), at: t.createdAt, item: itemName.get(String(t.item)) || '', ref: t.ref || String(t._id), receipt: t.receipt || '', status: STATUS_WORD[t.status] || t.status, done: t.status === 'completed', note: t.note || '', in: 0, out: 0, fee: t.fee || 0, what: '', who: '' };
+    if (t.kind === 'contribution') Object.assign(row, { what: `Contribution${t.source === 'mpesa' ? ' (M-Pesa)' : ' (wallet)'}`, who: `${n(t.user)}${hidden.has(String(t._id)) ? ' (anonymous)' : ''}`, in: t.amount, note: '' });
+    else if (t.kind === 'group_withdrawal') Object.assign(row, { what: `Paid to M-Pesa${t.fee ? ` (+ fee ${kes(t.fee)})` : ''}`, who: `${t.phone || ''} · by ${n(t.user)} (treasurer)`, out: t.amount + (t.fee || 0) });
+    else if (t.kind === 'group_send') Object.assign(row, { what: 'Sent to a member’s wallet', who: `${n(t.toUser)} · by ${n(t.user)} (treasurer)`, out: t.amount });
+    else if (t.kind === 'group_refund') Object.assign(row, { what: 'Refund', who: n(t.user), out: t.amount, note: '' });
+    else Object.assign(row, { what: KIND[t.kind] || t.kind, who: n(t.user) });
+    return row;
+  });
+  const byGroup = new Map();
+  for (const t of out) byGroup.set(t.groupId, [...(byGroup.get(t.groupId) || []), t]);
+  return { list: out, byGroup };
 }
 
 /** The groups report's filters. */
