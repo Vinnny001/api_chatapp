@@ -157,7 +157,9 @@ router.get(
             joinedAt: p.joinedAt,
             payments: on.has(String(p.user)),
             verified: ok.has(String(p.user)),
-            officiating: f?.officiatingAdmin && String(f.officiatingAdmin) === String(p.user),
+            // (Every group has a default officiating admin, its creator, from the moment anyone opens
+            // its money screen; it only means something once payments have been asked for.)
+            officiating: !!(f && f.state !== 'off' && f.officiatingAdmin && String(f.officiatingAdmin) === String(p.user)),
             treasurer: f?.treasurer && String(f.treasurer) === String(p.user),
             signatory: (f?.signatories || []).some((s) => String(s) === String(p.user)),
           }))

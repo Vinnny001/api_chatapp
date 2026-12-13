@@ -195,47 +195,65 @@ export async function adminReport(q, { summarize }) {
     );
   }
 
-  // groups
-  const fins = await GroupFinance.find({}).populate('conversation', 'name participants createdAt').lean();
-  const live = fins.filter((f) => f.conversation);
-  const convIds = live.map((f) => f.conversation._id);
+  // groups: ?groups=all|on|pending|off|money (default all) and ?q= (name contains)
+  const which = GROUP_FILTERS[q.groups] ? q.groups : 'all';
+  const convFilter = { type: 'group' };
+  const search = String(q.q || '').trim().slice(0, 60);
+  if (search) convFilter.name = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  const convs = await Conversation.find(convFilter, 'name participants createdAt createdBy').lean();
+  const fins = await GroupFinance.find({ conversation: { $in: convs.map((c) => c._id) } }).lean();
+  const finOf = new Map(fins.map((f) => [String(f.conversation), f]));
+  // A finance record in state "off" is only someone having opened the money screen: payments are off.
+  const stateOf = (c) => finOf.get(String(c._id))?.state || 'off';
+  const convIds = convs.map((c) => c._id);
   const items = await GroupItem.find({ conversation: { $in: convIds } }, 'conversation status').lean();
-  const [pots, flows, names] = await Promise.all([
+  const [pots, flows] = await Promise.all([
     MoneyAccount.find({ _id: { $in: items.map((i) => `item:${i._id}`) } }, 'balance').lean(),
     MoneyTxn.aggregate([
       { $match: { group: { $in: convIds }, status: 'completed', completedAt: { $gte: from, $lt: to } } },
       { $group: { _id: { g: '$group', k: '$kind' }, amount: { $sum: '$amount' }, fees: { $sum: '$fee' }, count: { $sum: 1 } } },
     ]),
-    nameMap(live.flatMap((f) => [f.officiatingAdmin, f.treasurer])),
   ]);
   const potOf = new Map(pots.map((a) => [a._id.slice(5), a.balance]));
-  const rows = live
-    .map((f) => {
-      const id = String(f.conversation._id);
-      const mine = items.filter((i) => String(i.conversation) === id);
-      const flow = (k) => flows.find((x) => String(x._id.g) === id && x._id.k === k) || { amount: 0, fees: 0, count: 0 };
-      return {
-        name: f.conversation.name || 'Group',
-        members: f.conversation.participants?.length || 0,
-        state: STATE[f.state] || f.state,
-        admin: names.get(String(f.officiatingAdmin)) || '',
-        treasurer: names.get(String(f.treasurer)) || '',
-        signatories: (f.signatories || []).length,
-        items: mine.length,
-        active: mine.filter((i) => i.status === 'active').length,
-        pot: mine.reduce((s, i) => s + (potOf.get(String(i._id)) || 0), 0),
-        in: flow('contribution').amount,
-        out: flow('group_withdrawal').amount + flow('group_send').amount,
-        refunds: flow('group_refund').amount,
-        fees: flow('group_withdrawal').fees,
-      };
-    })
-    .sort((a, b) => b.pot - a.pot || b.in - a.in);
+  const all = convs.map((c) => {
+    const id = String(c._id);
+    const f = finOf.get(id);
+    const state = stateOf(c);
+    const mine = items.filter((i) => String(i.conversation) === id);
+    const flow = (k) => flows.find((x) => String(x._id.g) === id && x._id.k === k) || { amount: 0, fees: 0, count: 0 };
+    return {
+      id,
+      stateKey: state,
+      name: c.name || 'Group',
+      members: c.participants?.length || 0,
+      created: c.createdAt,
+      creator: c.createdBy,
+      state: STATE[state] || state,
+      // (money roles only once payments were asked for: before that the officiating admin is just the default)
+      officiating: state !== 'off' ? f?.officiatingAdmin : null,
+      treasurer: state !== 'off' ? f?.treasurer : null,
+      signatories: state !== 'off' ? (f?.signatories || []).length : 0,
+      items: mine.length,
+      active: mine.filter((i) => i.status === 'active').length,
+      pot: mine.reduce((s, i) => s + (potOf.get(String(i._id)) || 0), 0),
+      in: flow('contribution').amount,
+      out: flow('group_withdrawal').amount + flow('group_send').amount,
+      refunds: flow('group_refund').amount,
+      fees: flow('group_withdrawal').fees,
+    };
+  });
+  const rows = all.filter(GROUP_FILTERS[which].keep).sort((a, b) => b.pot - a.pot || b.in - a.in || b.members - a.members || a.name.localeCompare(b.name));
+  const max = format === 'csv' ? MAX_CSV_ROWS : MAX_PDF_ROWS;
+  if (rows.length > max) throw new HttpError(400, `More than ${max.toLocaleString()} groups: narrow the filter${format === 'pdf' ? ' or use CSV' : ''}.`);
+  const names = await nameMap(rows.flatMap((r) => [r.officiating, r.treasurer, r.creator]));
+  const nm = (id) => (id ? names.get(String(id)) || 'Deleted account' : '');
+  const filterText = `${GROUP_FILTERS[which].label}${search ? ` named “${search}”` : ''}`;
+  const count = (k) => all.filter((r) => GROUP_FILTERS[k].keep(r)).length;
   if (format === 'csv') {
     return out(
       csv(
-        ['Group', 'Members', 'Payments', 'Officiating admin', 'Treasurer', 'Signatories', 'Items', 'Active items', 'Pot now (KES)', 'Contributions in period', 'Paid out in period', 'Refunded in period', 'Fees in period'],
-        rows.map((r) => [r.name, r.members, r.state, r.admin, r.treasurer, r.signatories, r.items, r.active, r.pot, r.in, r.out, r.refunds, r.fees])
+        ['Group', 'Members', 'Created', 'Created by', 'Payments', 'Officiating admin', 'Treasurer', 'Signatories', 'Items', 'Active items', 'Pot now (KES)', 'Contributions in period', 'Paid out in period', 'Refunded in period', 'Fees in period'],
+        rows.map((r) => [r.name, r.members, iso(r.created), nm(r.creator), r.state, nm(r.officiating), nm(r.treasurer), r.signatories, r.items, r.active, r.pot, r.in, r.out, r.refunds, r.fees])
       )
     );
   }
@@ -243,25 +261,35 @@ export async function adminReport(q, { summarize }) {
   return out(
     await renderPdf({
       title: 'Groups report',
-      subtitle: period,
+      subtitle: `${period} · ${filterText}`,
       info: [
-        ['Groups with payments', String(rows.length)],
-        ['In group pots now', `KES ${kes(sum('pot'))}`],
-        ['Contributions in the period', `KES ${kes(sum('in'))}`],
-        ['Paid out in the period', `KES ${kes(sum('out'))}`],
+        ['Groups in this report', String(rows.length)],
+        ['Payments on / in progress / off', `${count('on')} / ${count('pending')} / ${count('off')}${search ? ' (matching the name)' : ''}`],
+        ['In these groups’ pots now', `KES ${kes(sum('pot'))}`],
+        ['Contributions / paid out in the period', `KES ${kes(sum('in'))} / KES ${kes(sum('out'))}`],
       ],
       blocks: [
         {
           heading: 'Groups',
           table: {
-            columns: [{ label: 'Group', width: 2 }, { label: 'Members', width: 0.8, align: 'right' }, { label: 'Payments', width: 1.2 }, { label: 'Treasurer', width: 1.4 }, { label: 'Pot now', width: 1, align: 'right' }, { label: 'In', width: 1, align: 'right' }, { label: 'Out', width: 1, align: 'right' }, { label: 'Refunds', width: 0.9, align: 'right' }],
-            rows: rows.map((r) => [r.name, String(r.members), r.state, r.treasurer || '-', kes(r.pot), kes(r.in), kes(r.out), kes(r.refunds)]),
+            columns: [{ label: 'Group', width: 1.9 }, { label: 'Members', width: 0.75, align: 'right' }, { label: 'Payments', width: 1.25 }, { label: 'Officiating / treasurer', width: 1.6 }, { label: 'Pot now', width: 0.95, align: 'right' }, { label: 'In', width: 0.9, align: 'right' }, { label: 'Out', width: 0.9, align: 'right' }, { label: 'Refunds', width: 0.85, align: 'right' }],
+            rows: rows.map((r) => [r.name, String(r.members), r.state, [nm(r.officiating), nm(r.treasurer) && `Treasurer: ${nm(r.treasurer)}`].filter(Boolean).join('\n') || '-', kes(r.pot), kes(r.in), kes(r.out), kes(r.refunds)]),
             totals: ['Totals', String(sum('members')), '', '', kes(sum('pot')), kes(sum('in')), kes(sum('out')), kes(sum('refunds'))],
-            empty: 'No group has payments yet.',
+            empty: 'No groups match this filter.',
           },
         },
+        { text: 'Payments: On (and roles pending) = money can come in; In progress = members voting or waiting for ChatApp’s review; Off = never asked for, or turned down. Money roles are shown once a group has asked for payments.' },
       ],
-      footer: `ChatApp groups report · ${period} · ${made}`,
+      footer: `ChatApp groups report · ${period} · ${filterText} · ${made}`,
     })
   );
 }
+
+/** The groups report's filters. */
+export const GROUP_FILTERS = {
+  all: { label: 'All groups', keep: () => true },
+  on: { label: 'Payments on', keep: (r) => r.stateKey === 'active' || r.stateKey === 'active_locked' },
+  pending: { label: 'Payments in progress (voting or review)', keep: (r) => r.stateKey === 'member_vote' || r.stateKey === 'platform_review' },
+  off: { label: 'Payments off', keep: (r) => r.stateKey === 'off' },
+  money: { label: 'Groups holding money', keep: (r) => r.pot > 0 },
+};
