@@ -309,6 +309,7 @@ export function txnView(t, viewerId, names = new Map()) {
     note: t.note || '',
     counterparty: t.kind === 'send' ? { id: String(incoming ? t.user : t.toUser), name: names.get(String(incoming ? t.user : t.toUser)) || null } : null,
     conversationId: t.conversation ? String(t.conversation) : null,
+    ref: t.ref || null,
     receipt: t.receipt || null,
     resultDesc: t.status === 'failed' ? t.resultDesc || null : null,
     createdAt: t.createdAt,

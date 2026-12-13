@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import PDFDocument from 'pdfkit';
 
 // PDF documents (statements and admin reports), A4, built from simple blocks:
@@ -13,10 +15,21 @@ const MUTED = '#66707a';
 const LINE = '#d9dee3';
 const STRIPE = '#f4f6f8';
 
+// The app's logo, top right of the first page (api/assets/logo.png, the app icon).
+const LOGO = (() => {
+  try {
+    return fs.readFileSync(fileURLToPath(new URL('../../assets/logo.png', import.meta.url)));
+  } catch {
+    return null;
+  }
+})();
+const LOGO_SIZE = 52;
+
 const clean = (v) =>
   String(v ?? '')
-    .replace(/[^\x20-\x7E\xA0-\xFF‘’“”–—•…·€]/g, '')
-    .replace(/\s+/g, ' ')
+    .replace(/[^\n\x20-\x7E\xA0-\xFF‘’“”–—•…·€]/g, '')
+    .replace(/[^\S\n]+/g, ' ')
+    .replace(/ *\n */g, '\n')
     .trim();
 
 export function renderPdf({ title, subtitle, info = [], blocks = [], footer = '' }) {
@@ -36,9 +49,12 @@ export function renderPdf({ title, subtitle, info = [], blocks = [], footer = ''
 
     // Header
     doc.rect(0, 0, doc.page.width, 6).fill(GREEN);
+    if (LOGO) doc.image(LOGO, left + width - LOGO_SIZE, 20, { width: LOGO_SIZE, height: LOGO_SIZE });
+    const textW = width - (LOGO ? LOGO_SIZE + 12 : 0);
     doc.fillColor(GREEN).font('Helvetica-Bold').fontSize(11).text('ChatApp', left, 24);
-    doc.fillColor(INK).font('Helvetica-Bold').fontSize(18).text(clean(title), left, 42, { width });
-    if (subtitle) doc.fillColor(MUTED).font('Helvetica').fontSize(10).text(clean(subtitle), { width });
+    doc.fillColor(INK).font('Helvetica-Bold').fontSize(18).text(clean(title), left, 42, { width: textW });
+    if (subtitle) doc.fillColor(MUTED).font('Helvetica').fontSize(10).text(clean(subtitle), { width: textW });
+    doc.y = Math.max(doc.y, 20 + LOGO_SIZE + 4);
     doc.moveDown(0.6);
     if (info.length) {
       const y0 = doc.y;

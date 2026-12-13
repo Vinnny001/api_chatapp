@@ -190,7 +190,7 @@ export async function walletStatement(userId, q) {
     }
     if (r.delta > 0) moneyIn += r.delta;
     else moneyOut -= r.delta;
-    return [fmtTime(r.at), details, t.receipt || r.ref || shortRef(r.txn), r.delta > 0 ? kes(r.delta) : '', r.delta < 0 ? kes(-r.delta) : '', kes(r.balance)];
+    return [fmtTime(r.at), details, t.ref || shortRef(r.txn), r.delta > 0 ? kes(r.delta) : '', r.delta < 0 ? kes(-r.delta) : '', kes(r.balance)];
   });
 
   const ref = newRef();
@@ -230,7 +230,7 @@ export async function walletStatement(userId, q) {
           totals: ['', 'Totals', '', kes(moneyIn), kes(moneyOut), kes(closing)],
         },
       },
-      { text: 'Times are Kenya time (EAT). Withdrawals show the amount plus ChatApp’s fee taken from the wallet; a reversed withdrawal returns both. Quote the statement reference to ChatApp support to confirm this statement is genuine.' },
+      { text: 'References are ChatApp’s own (quote one to support to trace a transaction). Times are Kenya time (EAT). Withdrawals show the amount plus ChatApp’s fee taken from the wallet; a reversed withdrawal returns both. Quote the statement reference to ChatApp support to confirm this statement is genuine.' },
     ],
     footer: `ChatApp wallet statement ${ref} · ${wallet.fullName}`,
   });
@@ -297,7 +297,7 @@ export async function groupStatement(userId, conv, q) {
     }
     if (r.delta > 0) moneyIn += r.delta;
     else moneyOut -= r.delta;
-    return [fmtTime(r.at), item, details, t.receipt || r.ref || shortRef(r.txn), r.delta > 0 ? kes(r.delta) : '', r.delta < 0 ? kes(-r.delta) : '', kes(r.balance)];
+    return [fmtTime(r.at), item, details, t.ref || shortRef(r.txn), r.delta > 0 ? kes(r.delta) : '', r.delta < 0 ? kes(-r.delta) : '', kes(r.balance)];
   });
 
   const itemRows = items
@@ -370,7 +370,7 @@ export async function groupStatement(userId, conv, q) {
           totals: ['', '', 'Totals', '', kes(moneyIn), kes(moneyOut), kes(closing)],
         },
       },
-      { text: 'Times are Kenya time (EAT). Anonymous gifts stay anonymous. Every payment out was approved by the officiating admin and the signatories. Quote the statement reference to ChatApp support to confirm this statement is genuine.' },
+      { text: 'References are ChatApp’s own (quote one to support to trace a transaction). Times are Kenya time (EAT). Anonymous gifts stay anonymous. Every payment out was approved by the officiating admin and the signatories. Quote the statement reference to ChatApp support to confirm this statement is genuine.' },
     ],
     footer: `ChatApp group statement ${ref} · ${groupName}`,
   });

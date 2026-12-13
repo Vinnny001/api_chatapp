@@ -36,6 +36,7 @@ async function namesFor(ids) {
 
 const txnOut = (t, names) => ({
   id: String(t._id),
+  ref: t.ref || null,
   kind: t.kind,
   status: t.status,
   amount: t.amount,
@@ -195,7 +196,7 @@ router.get(
     const q = String(req.query.q || '').trim();
     if (q) {
       const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      filter.$or = [{ receipt: rx }, { phone: rx }, ...(mongoose.isValidObjectId(q) ? [{ _id: q }] : [])];
+      filter.$or = [{ ref: q.toUpperCase() }, { receipt: rx }, { phone: rx }, ...(mongoose.isValidObjectId(q) ? [{ _id: q }] : [])];
     }
     if (req.query.before) filter.createdAt = { $lt: new Date(String(req.query.before)) };
     const list = await MoneyTxn.find(filter).sort({ createdAt: -1 }).limit(50).lean();

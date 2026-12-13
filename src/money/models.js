@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 
 const { ObjectId } = mongoose.Schema.Types;
@@ -144,6 +145,19 @@ const moneyTxnSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+/**
+ * ChatApp's own reference for a transaction ("TX" + 10 letters/digits, without look-alikes such
+ * as 0/O and 1/I): printed on statements and reports and searchable on the admin page, whatever
+ * M-Pesa's receipt is (or when there's none: sends, group payments).
+ */
+const REF_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+export const newTxnRef = () => `TX${[...crypto.randomBytes(10)].map((b) => REF_CHARS[b % REF_CHARS.length]).join('')}`;
+moneyTxnSchema.add({ ref: { type: String } });
+moneyTxnSchema.pre('validate', function setRef(next) {
+  if (!this.ref) this.ref = newTxnRef();
+  next();
+});
+moneyTxnSchema.index({ ref: 1 }, { unique: true, partialFilterExpression: { ref: { $type: 'string' } } });
 moneyTxnSchema.index({ status: 1, completedAt: -1 });
 moneyTxnSchema.index({ user: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 moneyTxnSchema.index({ user: 1, createdAt: -1 });
@@ -203,3 +217,14 @@ export const LedgerHead = mongoose.models.LedgerHead || mongoose.model('LedgerHe
 export const MoneyTxn = mongoose.models.MoneyTxn || mongoose.model('MoneyTxn', moneyTxnSchema);
 export const MoneySettings = mongoose.models.MoneySettings || mongoose.model('MoneySettings', moneySettingsSchema);
 export const MpesaBalance = mongoose.models.MpesaBalance || mongoose.model('MpesaBalance', mpesaBalanceSchema);
+
+/** Transactions made before references existed get one (once, at startup). */
+export async function fillTxnRefs() {
+  for (;;) {
+    const batch = await MoneyTxn.find({ ref: { $exists: false } }, '_id').limit(500).lean();
+    if (!batch.length) return;
+    await MoneyTxn.bulkWrite(batch.map((t) => ({ updateOne: { filter: { _id: t._id, ref: { $exists: false } }, update: { $set: { ref: newTxnRef() } } } })), { ordered: false }).catch((e) => {
+      if (e.code !== 11000) throw e; // (a clash: those are picked up on the next pass)
+    });
+  }
+}

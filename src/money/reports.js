@@ -157,8 +157,8 @@ export async function adminReport(q, { summarize }) {
     if (format === 'csv') {
       return out(
         csv(
-          ['Created', 'Completed', 'ID', 'Kind', 'Status', 'Amount', 'Fee', 'M-Pesa charge', 'By', 'To', 'Phone', 'Group', 'Receipt', 'Note', 'M-Pesa result'],
-          list.map((t) => [iso(t.createdAt), iso(t.completedAt), String(t._id), KIND[t.kind] || t.kind, t.status, t.amount, t.fee || 0, t.mpesaCost ?? '', n(t.user), n(t.toUser), t.phone || '', g.get(String(t.group)) || '', t.receipt || '', t.note || '', t.resultDesc || ''])
+          ['Created', 'Completed', 'ChatApp reference', 'M-Pesa receipt', 'Kind', 'Status', 'Amount', 'Fee', 'M-Pesa charge', 'By', 'To', 'Phone', 'Group', 'Note', 'M-Pesa result'],
+          list.map((t) => [iso(t.createdAt), iso(t.completedAt), t.ref || String(t._id), t.receipt || '', KIND[t.kind] || t.kind, t.status, t.amount, t.fee || 0, t.mpesaCost ?? '', n(t.user), n(t.toUser), t.phone || '', g.get(String(t.group)) || '', t.note || '', t.resultDesc || ''])
         )
       );
     }
@@ -177,13 +177,13 @@ export async function adminReport(q, { summarize }) {
           {
             heading: 'Transactions',
             table: {
-              columns: [{ label: 'Created', width: 1.25 }, { label: 'Kind', width: 1.2 }, { label: 'Status', width: 0.9 }, { label: 'By / to', width: 2 }, { label: 'Receipt', width: 1.1 }, { label: 'Amount', width: 0.95, align: 'right' }, { label: 'Fee', width: 0.65, align: 'right' }],
+              columns: [{ label: 'Created', width: 1.25 }, { label: 'Kind', width: 1.2 }, { label: 'Status', width: 0.9 }, { label: 'By / to', width: 1.75 }, { label: 'Ref / M-Pesa', width: 1.35 }, { label: 'Amount', width: 0.95, align: 'right' }, { label: 'Fee', width: 0.65, align: 'right' }],
               rows: list.map((t) => [
                 fmtTime(t.createdAt),
                 KIND[t.kind] || t.kind,
                 t.status,
-                [n(t.user), t.toUser && String(t.toUser) !== String(t.user) ? `→ ${n(t.toUser)}` : '', t.phone ? `→ ${t.phone}` : '', t.group ? `(${g.get(String(t.group)) || 'group'})` : ''].filter(Boolean).join(' '),
-                t.receipt || '',
+                [n(t.user), t.toUser && String(t.toUser) !== String(t.user) ? `to ${n(t.toUser)}` : '', t.phone ? `(${t.phone})` : '', t.group ? `(${g.get(String(t.group)) || 'group'})` : ''].filter(Boolean).join(' '),
+                [t.ref || String(t._id), t.receipt].filter(Boolean).join('\n'),
                 kes(t.amount),
                 t.fee ? kes(t.fee) : '',
               ]),
