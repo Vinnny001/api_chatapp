@@ -108,6 +108,11 @@ const groupFinanceSchema = new mongoose.Schema(
       default: undefined,
     },
     historyStartedAt: Date, // when finance first became active (HIS-01)
+    // The admin in charge (officiatingAdmin) is 'acting' until payments are approved, then
+    // 'officiating'. An officiating admin can step down to acting, then hand over.
+    leadTitle: { type: String, enum: ['acting', 'officiating'], default: undefined },
+    // Handing the lead to another group admin: every other group admin (the new one included) accepts.
+    handover: { type: { _id: false, to: ObjectId, by: ObjectId, at: Date, accepted: [ObjectId], expiresAt: Date }, default: undefined },
     lastWithdrawalAt: Date, // the interval between requests (MNY-07)
   },
   { timestamps: true }
@@ -166,6 +171,8 @@ const groupItemSchema = new mongoose.Schema(
     participants: { type: [ObjectId], default: undefined },
     // running totals
     raised: { type: Number, default: 0 },
+    // bill: unpaid shares of people who left, open to anyone in the group
+    openBalance: { type: Number, default: undefined },
     contributors: { type: Number, default: 0 },
     // termination (spec 7.3)
     termination: {
@@ -187,6 +194,7 @@ const contributionSchema = new mongoose.Schema(
     source: { type: String, enum: ['wallet', 'mpesa'], required: true },
     visibility: { type: String, enum: ['public', 'admin_only', 'anonymous'], default: 'public' },
     round: Number, // chama
+    shared: { type: Boolean, default: undefined }, // bill: paid towards the shared balance (not a share)
     status: { type: String, enum: ['pending', 'completed', 'failed', 'refunded'], required: true },
     txn: { type: ObjectId, ref: 'MoneyTxn' },
     receipt: String,
@@ -233,7 +241,13 @@ const groupDisputeSchema = new mongoose.Schema(
   {
     conversation: { type: ObjectId, ref: 'Conversation', required: true, index: true },
     raisedBy: { type: ObjectId, ref: 'User', required: true, index: true },
-    type: { type: String, enum: ['change_admin', 'change_roles', 'misuse', 'wrong_withdrawal', 'termination', 'other'], required: true },
+    // role_exit / role_removal / admin_exit / member_removal are opened by the system (see membership.js)
+    type: { type: String, enum: ['change_admin', 'change_roles', 'misuse', 'wrong_withdrawal', 'termination', 'other', 'role_exit', 'role_removal', 'admin_exit', 'member_removal'], required: true },
+    // who it's about: { user, role (treasurer | signatory | lead), by (who asked), leaveGroup }
+    subject: { type: { _id: false, user: ObjectId, role: String, by: ObjectId, leaveGroup: Boolean }, default: undefined },
+    // statements from the people involved (the remaining admin, the person removed...)
+    responses: { type: [{ _id: false, user: ObjectId, text: String, documents: [ObjectId], at: Date }], default: [] },
+    dueAt: Date, // dropped if not decided by then (member_removal: 5 days)
     item: { type: ObjectId, ref: 'GroupItem' },
     withdrawal: { type: ObjectId, ref: 'GroupWithdrawal' },
     description: { type: String, required: true },
@@ -247,6 +261,25 @@ const groupDisputeSchema = new mongoose.Schema(
 );
 
 /** A later member asking to see the group's earlier money history (spec 13). */
+/**
+ * Someone who left a group with payments, or was removed. For 72 hours after leaving they can
+ * still raise a dispute about the group's money; a removal opens one automatically.
+ */
+const groupDepartureSchema = new mongoose.Schema(
+  {
+    conversation: { type: ObjectId, ref: 'Conversation', required: true },
+    user: { type: ObjectId, ref: 'User', required: true },
+    kind: { type: String, enum: ['left', 'removed'], required: true },
+    by: { type: ObjectId, ref: 'User' },
+    note: { type: String, maxlength: 300 },
+    disputeUntil: Date,
+    dispute: { type: ObjectId, ref: 'GroupDispute' },
+  },
+  { timestamps: true }
+);
+groupDepartureSchema.index({ user: 1, createdAt: -1 });
+groupDepartureSchema.index({ conversation: 1, user: 1 });
+
 const historyRequestSchema = new mongoose.Schema(
   {
     conversation: { type: ObjectId, ref: 'Conversation', required: true },
@@ -270,3 +303,4 @@ export const Contribution = model('Contribution', contributionSchema);
 export const GroupWithdrawal = model('GroupWithdrawal', groupWithdrawalSchema);
 export const GroupDispute = model('GroupDispute', groupDisputeSchema);
 export const HistoryRequest = model('HistoryRequest', historyRequestSchema);
+export const GroupDeparture = model('GroupDeparture', groupDepartureSchema);

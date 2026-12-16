@@ -31,6 +31,7 @@ import {
 import { HttpError, handle } from '../middleware/errors.js';
 import { uploadUrl } from './users.js';
 import { ScheduledMessage } from '../models/ScheduledMessage.js';
+import { checkDeparture, checkRoleChange } from '../groups/membership.js';
 import {
   broadcastConversation,
   broadcastMessage,
@@ -504,6 +505,7 @@ router.patch(
     const member = conv.member(req.params.userId);
     if (!member) throw new HttpError(404, 'Not a member');
     if (member.role === role) return res.json({ ok: true });
+    await checkRoleChange(conv, req.params.userId, role); // money roles: the admin in charge stays an admin, the treasurer never is one
     if (role === 'member' && conv.participants.filter((p) => p.role === 'admin').length === 1) {
       throw new HttpError(400, 'A group needs at least one admin');
     }
@@ -530,6 +532,8 @@ router.delete(
     if (!leaving) requireGroupAdmin(conv, req.userId);
     const target = conv.member(targetId);
     if (!target) throw new HttpError(404, 'Not a member');
+    // Groups with payments: money roles, open disputes, chamas, the leave checkbox, the removal reason (membership.js).
+    const afterwards = await checkDeparture(conv, targetId, req.userId, req.body || {});
 
     conv.participants = conv.participants.filter((p) => !sameId(p.user, targetId));
     // Never leave a group without an admin: promote the longest-standing member.
@@ -540,6 +544,7 @@ router.delete(
     await conv.save();
 
     removeUserFromConversation(conv._id, targetId);
+    if (afterwards) await afterwards();
     const [actor, removed] = await names([req.userId, targetId]);
     if (conv.participants.length) {
       await postSystem(conv, leaving ? `${actor} left` : `${actor} removed ${removed}`);

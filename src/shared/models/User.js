@@ -29,6 +29,8 @@ const userSchema = new mongoose.Schema(
     disabledUntil: { type: Date, default: undefined },
     // People this user blocked (they can't message, call or see them).
     blocked: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }], default: undefined },
+    // The ChatApp team's own account (support, disputes): shown with an official badge.
+    official: { type: Boolean, default: undefined },
     avatarUrl: { type: String, default: null },
     about: { type: String, default: 'Hey there! I am using ChatApp.', maxlength: 140 },
     lastSeen: { type: Date, default: null },

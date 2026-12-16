@@ -6,7 +6,8 @@ import { logAction } from '../staff.js';
 import { ACCOUNTS } from '../money/ledger.js';
 import { MoneyAccount, Wallet } from '../money/models.js';
 import { readDoc, sendDoc } from './docs.js';
-import { DISPUTE_TYPES, financeOf, groupLimit, resolveDispute, reviewFinance } from './finance.js';
+import { DISPUTE_LABELS, financeOf, groupLimit, leadTitleOf, resolveDispute, reviewFinance } from './finance.js';
+import { bringChatApp, sendAsChatApp } from './membership.js';
 import { Contribution, GroupDispute, GroupFinance, GroupItem, GroupVote, GroupWithdrawal, RoleVerification, SecureDoc } from './models.js';
 import { reviewVerification } from './verification.js';
 
@@ -43,7 +44,7 @@ router.get(
     res.json({
       verifications: verifications.map((v) => ({ user: people.get(String(v.user)) || { id: String(v.user), name: 'Deleted account' }, fullName: v.fullName, submittedAt: v.submittedAt, pep: v.pep })),
       financeRequests: requests.map((r) => ({ group: group(r.conversation), admin: people.get(String(r.officiatingAdmin)) || null, groupType: r.request?.groupType, submittedAt: r.request?.submittedAt })),
-      disputes: disputes.map((d) => ({ id: String(d._id), group: group(d.conversation), raisedBy: people.get(String(d.raisedBy)) || null, type: d.type, typeLabel: DISPUTE_TYPES[d.type], status: d.status, createdAt: d.createdAt, overdue: Date.now() - d.createdAt > 48 * 3600_000 })),
+      disputes: disputes.map((d) => ({ id: String(d._id), group: group(d.conversation), raisedBy: people.get(String(d.raisedBy)) || null, type: d.type, typeLabel: DISPUTE_LABELS[d.type], status: d.status, createdAt: d.createdAt, overdue: Date.now() - d.createdAt > 48 * 3600_000 })),
     });
   })
 );
@@ -269,7 +270,7 @@ router.get(
       ...conv.participants.map((p) => p.user),
       ...contribs.map((c) => c.user),
       ...withdrawals.flatMap((w) => [w.requestedBy, w.destination?.user, ...w.approvals.map((a) => a.user)]),
-      ...disputes.map((d) => d.raisedBy),
+      ...disputes.flatMap((d) => [d.raisedBy, d.subject?.user, ...(d.responses || []).map((x) => x.user)]),
     ]);
     const verified = new Set((await RoleVerification.find({ user: { $in: conv.participants.map((p) => p.user) }, status: 'approved' }, 'user').lean()).map((v) => String(v.user)));
     const who = (id) => (id ? people.get(String(id)) || { id: String(id), name: 'Deleted account' } : null);
@@ -279,6 +280,7 @@ router.get(
       finance: {
         state: f.state,
         officiatingAdmin: who(f.officiatingAdmin),
+        leadTitle: leadTitleOf(f),
         treasurer: who(f.treasurer),
         signatories: f.signatories.map(who),
         rolesState: f.rolesState,
@@ -291,7 +293,7 @@ router.get(
       items: items.map((i) => ({ id: String(i._id), type: i.type, title: i.title, status: i.status, balance: byItem.get(ACCOUNTS.item(i._id)) || 0, raised: i.raised, target: i.target || i.total || null, termination: i.termination || null, refund: i.refund || null, createdAt: i.createdAt })),
       contributions: contribs.map((c) => ({ id: String(c._id), item: String(c.item), user: who(c.user), amount: c.amount, source: c.source, visibility: c.visibility, status: c.status, receipt: c.receipt || null, at: c.createdAt })),
       withdrawals: withdrawals.map((w) => ({ id: String(w._id), item: String(w.item), amount: w.amount, fee: w.fee, destination: { ...w.destination, user: w.destination.user ? who(w.destination.user) : null }, reason: w.reason, status: w.status, requestedBy: who(w.requestedBy), approvals: w.approvals.map((a) => ({ user: who(a.user), decision: a.decision, at: a.at })), document: w.document ? String(w.document) : null, resultNote: w.resultNote || null, createdAt: w.createdAt })),
-      disputes: disputes.map((d) => ({ id: String(d._id), type: d.type, typeLabel: DISPUTE_TYPES[d.type], status: d.status, raisedBy: who(d.raisedBy), description: d.description, requestedOutcome: d.requestedOutcome || null, item: d.item ? String(d.item) : null, withdrawal: d.withdrawal ? String(d.withdrawal) : null, documents: d.documents.map(String), resolution: d.resolution || null, createdAt: d.createdAt })),
+      disputes: disputes.map((d) => ({ id: String(d._id), type: d.type, typeLabel: DISPUTE_LABELS[d.type], status: d.status, raisedBy: who(d.raisedBy), description: d.description, requestedOutcome: d.requestedOutcome || null, item: d.item ? String(d.item) : null, withdrawal: d.withdrawal ? String(d.withdrawal) : null, documents: d.documents.map(String), resolution: d.resolution || null, createdAt: d.createdAt, about: d.subject?.user ? { ...who(d.subject.user), role: d.subject.role || null, leaveGroup: !!d.subject.leaveGroup } : null, responses: (d.responses || []).map((x) => ({ user: who(x.user), text: x.text, documents: (x.documents || []).map(String), at: x.at })), dueAt: d.dueAt || null })),
     });
   })
 );
@@ -311,8 +313,28 @@ router.post(
   '/disputes/:id/resolve',
   handle(async (req, res) => {
     const d = await resolveDispute(req.userId, oid(req.params.id), req.body || {});
-    await logAction(req.userId, `groups.dispute.${req.body?.outcome}`, { user: d.raisedBy, details: `${DISPUTE_TYPES[d.type]} · ${req.body?.note || ''}` });
+    await logAction(req.userId, `groups.dispute.${req.body?.outcome}`, { user: d.raisedBy, details: `${DISPUTE_LABELS[d.type]} · ${req.body?.note || ''}` });
     res.json({ ok: true, status: d.status });
+  })
+);
+
+/** The ChatApp account joins (or leaves: { leave: true }) a group with an open dispute. */
+router.post(
+  '/disputes/:id/chatapp',
+  handle(async (req, res) => {
+    const r = await bringChatApp(req.userId, req.params.id, { leave: req.body?.leave === true });
+    await logAction(req.userId, r.joined ? 'groups.chatappJoined' : 'groups.chatappLeft', { details: `dispute ${req.params.id}` });
+    res.json(r);
+  })
+);
+
+/** A message or poll from ChatApp to a group or a person: { group | user, text, poll }. */
+router.post(
+  '/chatapp/send',
+  handle(async (req, res) => {
+    const r = await sendAsChatApp(req.userId, req.body || {});
+    await logAction(req.userId, 'groups.sentAsChatApp', { user: req.body?.user || undefined, details: `${req.body?.group ? `group ${req.body.group}` : 'direct'} · ${req.body?.poll?.question ? `poll: ${String(req.body.poll.question).slice(0, 80)}` : String(req.body?.text || '').slice(0, 120)}` });
+    res.status(201).json(r);
   })
 );
 

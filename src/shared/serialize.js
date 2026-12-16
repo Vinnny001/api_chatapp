@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 
 // Shapes sent to clients. Both services use these so REST and socket payloads match exactly.
 
-export const USER_FIELDS = 'username phone email avatarUrl about lastSeen settings blocked';
+export const USER_FIELDS = 'username phone email avatarUrl about lastSeen settings blocked official';
 export const REPLY_POPULATE = { path: 'replyTo', select: 'sender type text media deletedForEveryone viewOnce poll.question e2ee.epoch' };
 
 export const isObjectId = (v) => v instanceof mongoose.Types.ObjectId;
@@ -29,6 +29,7 @@ export function publicUser(u, { self = false, hideLastSeen = false } = {}) {
     // Like WhatsApp, it goes both ways: hiding your last seen also hides everyone else's from you.
     lastSeen: self || (showLastSeen && !hideLastSeen) ? u.lastSeen ?? null : null,
   };
+  if (u.official) out.official = true; // the ChatApp team's account
   if (self || !u.username || showPhone) out.phone = u.phone;
   if (self || showEmail) out.email = u.email;
   if (self) {
