@@ -6,7 +6,7 @@ import { broadcastMessage, emitToConversations, emitToUser } from '../realtime.j
 import { ACCOUNTS, InsufficientFunds, balanceOf, inTransaction, post } from '../money/ledger.js';
 import { MoneyAccount, MoneyTxn, Wallet } from '../money/models.js';
 import { MpesaServiceError, requestStk } from '../money/mpesa.js';
-import { checkPin, dispatchPayout, kenyan, money, moneyHooks, requireWallet, settings, tell, walletOf, withdrawalFee } from '../money/service.js';
+import { checkPin, dispatchPayout, groupUnverifiedCap, kenyan, money, moneyHooks, requireWallet, settings, tell, walletOf, withdrawalFee } from '../money/service.js';
 import { ownDocs } from './docs.js';
 import { Contribution, GroupDispute, GroupFinance, GroupItem, GroupVote, GroupWithdrawal, HistoryRequest } from './models.js';
 import { isVerified, verifiedSet } from './verification.js';
@@ -142,6 +142,35 @@ async function potOf(conversationId) {
   return r[0]?.n || 0;
 }
 
+/**
+ * The limit on a group's money: until its officiating admin, treasurer and every signatory are
+ * chosen and ID-verified, the group pot (all its items together) can hold at most the admin's
+ * groupUnverifiedCap (KES 10,000 by default). M-Pesa payments still waiting count against it.
+ * → { limited, cap, pot, room (what can still come in; null when not limited), missing: [roles] }
+ */
+export async function groupLimit(conv, f) {
+  const cap = groupUnverifiedCap(await settings());
+  const ok = await verifiedSet([f.officiatingAdmin, f.treasurer, ...(f.signatories || [])].filter(Boolean));
+  const missing = [];
+  if (!f.officiatingAdmin || !ok.has(sid(f.officiatingAdmin))) missing.push('Officiating admin: ID not verified yet');
+  if (!f.treasurer) missing.push('Treasurer: not chosen yet');
+  else if (!ok.has(sid(f.treasurer))) missing.push('Treasurer: ID not verified');
+  const need = (f.request?.signatories || 2) - 1;
+  if ((f.signatories || []).length < need) missing.push('Signatories: not chosen yet');
+  else if (f.signatories.some((x) => !ok.has(sid(x)))) missing.push('Signatories: not all ID-verified');
+  const limited = missing.length > 0;
+  if (!limited) return { limited, cap, pot: null, room: null, missing };
+  const [pot, waiting] = await Promise.all([
+    potOf(conv._id),
+    MoneyTxn.aggregate([
+      { $match: { group: conv._id, kind: 'contribution', status: 'pending', createdAt: { $gte: new Date(Date.now() - 10 * 60_000) } } },
+      { $group: { _id: null, n: { $sum: '$amount' } } },
+    ]),
+  ]);
+  return { limited, cap, pot, room: Math.max(0, cap - pot - (waiting[0]?.n || 0)), missing };
+}
+const limitText = (l) => `Until its officiating admin, treasurer and signatories are all chosen and ID-verified, this group can hold up to ${money(l.cap)}.`;
+
 // ---------------------------------------------------------------- the view
 
 function itemView(item, { balance, viewerId, officiating, mine, contributors, names }) {
@@ -256,6 +285,7 @@ export async function financeView(conv, userId) {
   const canRequest = [];
   if (f.state !== 'active') canRequest.push(f.state === 'active_locked' ? 'Withdrawals unlock when the treasurer and signatories are approved' : 'Group payments aren’t on yet');
   if (ids.length < 3) canRequest.push('Payments paused: a group needs at least 3 members');
+  if (f.state === 'active' && f.officiatingAdmin && !verified.has(sid(f.officiatingAdmin))) canRequest.push('Withdrawals wait until the officiating admin’s ID is verified');
   if (fz.frozen) canRequest.push(fz.disputes ? 'Paused while a dispute is open' : 'Paused while a vote is open');
   if (openWithdrawal) canRequest.push('Another request is still open');
   const gapUntil = f.lastWithdrawalAt ? new Date(+f.lastWithdrawalAt + WITHDRAW_GAP_MS) : null;
@@ -325,6 +355,8 @@ export async function financeView(conv, userId) {
     history: { limitedFrom: historyFrom, request: historyReq ? { status: historyReq.status, at: historyReq.createdAt } : null },
     historyRequests: officiating ? (await HistoryRequest.find({ conversation: conv._id, status: 'pending' }).lean()).map((h) => ({ id: String(h._id), user: person(h.user), reason: h.reason || '', at: h.createdAt })) : [],
     withdrawalBlockers: canRequest,
+    unverifiedCap: groupUnverifiedCap(await settings()),
+    limit: financeActive(f) || f.state !== 'off' ? await (async () => { const l = await groupLimit(conv, f); return { ...l, text: l.limited ? limitText(l) : '' }; })() : null,
     limits: { itemsPerType: ITEM_LIMIT, documentAbove: DOCUMENT_ABOVE },
     me: {
       id: sid(userId),
@@ -433,7 +465,7 @@ export async function requestFinance(userId, conversationId, b) {
   if (!isOfficiating(f, userId)) throw new HttpError(403, 'Only the officiating admin can turn on group payments');
   if (f.state !== 'off') throw new HttpError(409, 'Group payments are already requested or on');
   const wallet = await requireWallet(userId);
-  if (!(await isVerified(userId))) throw new HttpError(403, 'Verify your ID first (Verify as officiating admin)', undefined, 'not_verified');
+  // (No ID needed to start: until the money roles are all verified the group can hold only a limited amount, see groupLimit.)
   const members = memberIds(conv);
   if (members.length < 3) throw new HttpError(409, 'A group needs at least 3 members to turn on payments'); // GRP-07
 
@@ -478,7 +510,8 @@ export async function requestFinance(userId, conversationId, b) {
     throw new HttpError(409, 'Group payments are already requested');
   }
   const names = await namesOf([userId]);
-  await card(conv, 'finance_requested', `${names.get(sid(userId))} (officiating admin) asked to turn on group payments. Open the vote to Allow or Disallow. It closes in 72 hours and needs more than 25% of members to allow.`);
+  const lim = await groupLimit(conv, await financeOf(conv));
+  await card(conv, 'finance_requested', `${names.get(sid(userId))} (officiating admin) asked to turn on group payments. Open the vote to Allow or Disallow. It closes in 72 hours and needs more than 25% of members to allow.${lim.limited ? ` ${limitText(lim)}` : ''}`);
   notify(conv);
   return financeView(conv, userId);
 }
@@ -497,10 +530,13 @@ export async function reviewFinance(staffId, conversationId, { decision, note })
     { _id: f._id, state: 'platform_review' },
     { $set: { state: approve ? 'active_locked' : 'off', review: { by: staffId, at: new Date(), decision, note: why }, ...(approve && !f.historyStartedAt && { historyStartedAt: new Date() }) } }
   );
+  const lim = approve ? await groupLimit(conv, await financeOf(conv)) : null;
   await card(
     conv,
     'platform_review',
-    approve
+    approve && lim.limited
+      ? `The ChatApp team approved group payments. The officiating admin can now start harambees, chamas and bill splits, and members can contribute. ${limitText(lim)}`
+      : approve
       ? 'The ChatApp team approved group payments. The officiating admin can now start harambees, chamas and bill splits, and members can contribute. Withdrawals unlock once a treasurer and signatories are voted in.'
       : `The ChatApp team didn’t approve group payments: ${why}. The officiating admin can fix this and ask again.`
   );
@@ -683,6 +719,17 @@ export async function contribute(userId, itemId, b) {
     if (await Contribution.exists({ item: item._id, user: userId, status: { $in: ['completed', 'pending'] } })) throw new HttpError(409, 'You’ve already paid your share');
     amount = item.share;
   }
+  const lim = await groupLimit(conv, f);
+  if (lim.limited && amount > lim.room) {
+    throw new HttpError(
+      409,
+      lim.room > 0
+        ? `${limitText(lim)} It can take ${money(lim.room)} more now.`
+        : `This group has reached its ${money(lim.cap)} limit. ${limitText(lim)}`,
+      undefined,
+      'group_limit'
+    );
+  }
   const visibility = item.type === 'harambee' && ['admin_only', 'anonymous'].includes(b.visibility) ? b.visibility : 'public'; // VIS-07
   const key = b.key ? String(b.key).slice(0, 80) : undefined;
   if (key) {
@@ -863,6 +910,8 @@ export async function requestWithdrawal(userId, conversationId, b) {
   if (memberIds(conv).length < 3) throw new HttpError(409, 'Payments paused: a group needs at least 3 members'); // GRP-08
   await requireWallet(userId);
   if (!(await isVerified(userId))) throw new HttpError(403, 'Your ID verification is being reviewed again. Withdrawals wait until it’s approved.');
+  // The officiating admin approves every withdrawal, and only ID-verified people can approve.
+  if (!(await isVerified(f.officiatingAdmin))) throw new HttpError(409, 'Withdrawals wait until the officiating admin’s ID is verified (they approve every withdrawal)');
   const fz = await freeze(conv._id);
   if (fz.frozen) throw new HttpError(409, fz.disputes ? 'Withdrawals are paused while a dispute is open' : 'Withdrawals are paused while a vote is open'); // AT-19
   if (await GroupWithdrawal.exists({ conversation: conv._id, status: { $in: OPEN_WITHDRAWAL } })) throw new HttpError(409, 'Another request is still open (one at a time)');
@@ -936,7 +985,7 @@ export async function decideWithdrawal(userId, withdrawalId, { decision, pin, de
   if (w.approvals.some((a) => sid(a.user) === sid(userId))) throw new HttpError(409, 'You’ve already decided');
   if (!['approve', 'reject'].includes(decision)) throw new HttpError(400, 'Approve or reject');
   const wallet = await requireWallet(userId, { withPin: true });
-  if (decision === 'approve' && !(await isVerified(userId))) throw new HttpError(403, 'Your ID verification is being reviewed again. You can approve once it’s approved.');
+  if (decision === 'approve' && !(await isVerified(userId))) throw new HttpError(403, 'Money only leaves the group with ID-verified approvals. Verify your ID (or wait for its review) to approve.');
   await checkPin(wallet, pin);
   const at = new Date();
   const r = await GroupWithdrawal.updateOne(

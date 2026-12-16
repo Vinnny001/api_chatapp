@@ -123,6 +123,8 @@ export const feeTable = (s) => (feeMode(s) === 'cover' ? coverTable(s) : fixedFe
 
 /** How far back statements may go, in months (set on the admin page). */
 export const statementMonths = (s) => ({ statementMonths: s.statementMonths || 6, groupStatementMonths: s.groupStatementMonths || 3 });
+/** The most a group can hold while its officiating admin, treasurer and signatories aren't all ID-verified. */
+export const groupUnverifiedCap = (s) => (Number.isFinite(s.groupUnverifiedCap) ? s.groupUnverifiedCap : 10_000);
 
 /** Settings saved before 'cover' existed and never changed by an admin move to it, with the real B2C tariff. */
 export async function upgradeMoneySettings() {

@@ -179,6 +179,8 @@ const moneySettingsSchema = new mongoose.Schema(
     // Statements: how many months back people (and group treasurers) can ask for.
     statementMonths: { type: Number, default: 6 },
     groupStatementMonths: { type: Number, default: 3 },
+    // A group whose officiating admin, treasurer or signatories aren't all ID-verified can hold at most this (KES).
+    groupUnverifiedCap: { type: Number, default: 10_000 },
     feeRate: { type: Number, default: 0.015 },
     feeMin: { type: Number, default: 10 }, // at least KES 10
     feeFreeBelow: { type: Number, default: 101 }, // withdrawals up to KES 100 are free (M-Pesa charges nothing for them either)

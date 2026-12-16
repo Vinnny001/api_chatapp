@@ -9,7 +9,7 @@ import { logAction } from '../staff.js';
 import { ACCOUNTS, balanceOf, verifyLedger } from './ledger.js';
 import { MoneyAccount, MoneySettings, MoneyTxn, MpesaBalance, Wallet } from './models.js';
 import { MpesaServiceError, requestBalance, requestStatus, serviceHealth } from './mpesa.js';
-import { DEFAULT_PAYOUT_COSTS, PAYOUT_KINDS, commissionTable, coverTable, feeMode, fixedFeeTable, forgetSettings, mpesaCostOf, payoutCostTable, resolvePayout, settings, statementMonths, withdrawCommission } from './service.js';
+import { DEFAULT_PAYOUT_COSTS, PAYOUT_KINDS, commissionTable, coverTable, feeMode, fixedFeeTable, forgetSettings, groupUnverifiedCap, mpesaCostOf, payoutCostTable, resolvePayout, settings, statementMonths, withdrawCommission } from './service.js';
 import { GroupItem } from '../groups/models.js';
 import { adminReport } from './reports.js';
 import { StatementLog } from './statements.js';
@@ -180,7 +180,7 @@ export async function summarize(since, until, { dailyAll = true } = {}) {
         const i = itemMap.get(a._id.slice(5));
         return { item: a._id.slice(5), title: i?.title || '?', type: i?.type, status: i?.status, group: i?.conversation ? { id: String(i.conversation._id), name: i.conversation.name } : null, balance: a.balance };
       }),
-      settings: { ...s, feeMode: feeMode(s), withdrawFees: fixedFeeTable(s), commissionFees: commissionTable(s), coverBreakdown: coverTable(s, { merge: false }), payoutCosts: payoutCostTable(s), topupCosts: s.topupCosts || [], ...statementMonths(s) },
+      settings: { ...s, feeMode: feeMode(s), withdrawFees: fixedFeeTable(s), commissionFees: commissionTable(s), coverBreakdown: coverTable(s, { merge: false }), payoutCosts: payoutCostTable(s), topupCosts: s.topupCosts || [], ...statementMonths(s), groupUnverifiedCap: groupUnverifiedCap(s) },
       service: health,
     };
 }
@@ -243,6 +243,8 @@ const settingsSchema = z.object({
   // How far back statements can go (months)
   statementMonths: z.number().int().min(1).max(24),
   groupStatementMonths: z.number().int().min(1).max(24),
+  // Groups whose money roles aren't all verified hold at most this much
+  groupUnverifiedCap: z.number().int().min(0).max(1_000_000).optional(), // (left out by older admin pages: kept as it is)
   topupMax: z.number().int().min(10).max(250_000),
   sendMax: z.number().int().min(1).max(250_000),
   sendDailyMax: z.number().int().min(1).max(1_000_000),
@@ -268,7 +270,7 @@ router.put(
     forgetSettings();
     const t = (list) => (list || []).map((b) => `≤${b.upTo}:${b.fee}`).join(' ');
     const rule = { percent: `${(body.feeRate * 100).toFixed(2)}% (min KES ${body.feeMin}, free below KES ${body.feeFreeBelow})`, table: `fixed table ${t(body.withdrawFees)}`, cover: `M-Pesa charge + commission ${t(body.commissionFees)}` }[body.feeMode];
-    await logAction(req.userId, 'money.settings', { details: `withdrawal fee: ${rule} · M-Pesa charges ${t(body.payoutCosts)} · statements ${body.statementMonths}/${body.groupStatementMonths} months` });
+    await logAction(req.userId, 'money.settings', { details: `withdrawal fee: ${rule} · M-Pesa charges ${t(body.payoutCosts)} · statements ${body.statementMonths}/${body.groupStatementMonths} months · unverified groups up to KES ${body.groupUnverifiedCap ?? "(unchanged)"}` });
     res.json({ settings: await settings() });
   })
 );

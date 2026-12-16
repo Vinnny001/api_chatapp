@@ -6,7 +6,7 @@ import { logAction } from '../staff.js';
 import { ACCOUNTS } from '../money/ledger.js';
 import { MoneyAccount, Wallet } from '../money/models.js';
 import { readDoc, sendDoc } from './docs.js';
-import { DISPUTE_TYPES, financeOf, resolveDispute, reviewFinance } from './finance.js';
+import { DISPUTE_TYPES, financeOf, groupLimit, resolveDispute, reviewFinance } from './finance.js';
 import { Contribution, GroupDispute, GroupFinance, GroupItem, GroupVote, GroupWithdrawal, RoleVerification, SecureDoc } from './models.js';
 import { reviewVerification } from './verification.js';
 
@@ -285,6 +285,7 @@ router.get(
         request: f.request ? { ...f.request, registrationDoc: f.request.registrationDoc ? String(f.request.registrationDoc) : null, vote: undefined } : null,
         destinations: f.destinations,
         review: f.review || null,
+        limit: await groupLimit(conv, f), // until the money roles are all verified
       },
       votes: votes.map((v) => ({ id: String(v._id), type: v.type, title: v.title, status: v.status, threshold: v.threshold, eligible: v.eligible.length, allow: v.responses.filter((r) => r.response === 'allow').length, disallow: v.responses.filter((r) => r.response === 'disallow').length, closesAt: v.closesAt, result: v.result || null })),
       items: items.map((i) => ({ id: String(i._id), type: i.type, title: i.title, status: i.status, balance: byItem.get(ACCOUNTS.item(i._id)) || 0, raised: i.raised, target: i.target || i.total || null, termination: i.termination || null, refund: i.refund || null, createdAt: i.createdAt })),
