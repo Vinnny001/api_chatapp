@@ -285,7 +285,6 @@ export async function financeView(conv, userId) {
   const canRequest = [];
   if (f.state !== 'active') canRequest.push(f.state === 'active_locked' ? 'Withdrawals unlock when the treasurer and signatories are approved' : 'Group payments aren’t on yet');
   if (ids.length < 3) canRequest.push('Payments paused: a group needs at least 3 members');
-  if (f.state === 'active' && f.officiatingAdmin && !verified.has(sid(f.officiatingAdmin))) canRequest.push('Withdrawals wait until the officiating admin’s ID is verified');
   if (fz.frozen) canRequest.push(fz.disputes ? 'Paused while a dispute is open' : 'Paused while a vote is open');
   if (openWithdrawal) canRequest.push('Another request is still open');
   const gapUntil = f.lastWithdrawalAt ? new Date(+f.lastWithdrawalAt + WITHDRAW_GAP_MS) : null;
@@ -356,6 +355,8 @@ export async function financeView(conv, userId) {
     historyRequests: officiating ? (await HistoryRequest.find({ conversation: conv._id, status: 'pending' }).lean()).map((h) => ({ id: String(h._id), user: person(h.user), reason: h.reason || '', at: h.createdAt })) : [],
     withdrawalBlockers: canRequest,
     unverifiedCap: groupUnverifiedCap(await settings()),
+    // Some approver isn't ID-verified yet: payouts (amount + fee) can't go above unverifiedCap.
+    payoutsLimited: [f.officiatingAdmin, ...f.signatories].filter(Boolean).some((a) => !verified.has(sid(a))),
     limit: financeActive(f) || f.state !== 'off' ? await (async () => { const l = await groupLimit(conv, f); return { ...l, text: l.limited ? limitText(l) : '' }; })() : null,
     limits: { itemsPerType: ITEM_LIMIT, documentAbove: DOCUMENT_ABOVE },
     me: {
@@ -566,7 +567,9 @@ export async function proposeRoles(userId, conversationId, b) {
   const verified = await verifiedSet([treasurer, ...signatories]);
   for (const id of [treasurer, ...signatories]) {
     if (!(await walletOf(id))) throw new HttpError(400, `${names.get(id)} hasn’t turned on payments yet`);
-    if (!verified.has(id)) throw new HttpError(400, `${names.get(id)} must verify their ID first (they can do it from this group’s payments screen)`);
+    // The treasurer must be ID-verified; signatories may verify later (until then the group stays
+    // limited, and they can approve only payouts within the limit).
+    if (id === treasurer && !verified.has(id)) throw new HttpError(400, `${names.get(id)} must verify their ID first to be treasurer (they can do it from this group’s payments screen)`);
   }
   const threshold = f.request?.threshold || 0.51;
   const votes = [];
@@ -910,8 +913,6 @@ export async function requestWithdrawal(userId, conversationId, b) {
   if (memberIds(conv).length < 3) throw new HttpError(409, 'Payments paused: a group needs at least 3 members'); // GRP-08
   await requireWallet(userId);
   if (!(await isVerified(userId))) throw new HttpError(403, 'Your ID verification is being reviewed again. Withdrawals wait until it’s approved.');
-  // The officiating admin approves every withdrawal, and only ID-verified people can approve.
-  if (!(await isVerified(f.officiatingAdmin))) throw new HttpError(409, 'Withdrawals wait until the officiating admin’s ID is verified (they approve every withdrawal)');
   const fz = await freeze(conv._id);
   if (fz.frozen) throw new HttpError(409, fz.disputes ? 'Withdrawals are paused while a dispute is open' : 'Withdrawals are paused while a vote is open'); // AT-19
   if (await GroupWithdrawal.exists({ conversation: conv._id, status: { $in: OPEN_WITHDRAWAL } })) throw new HttpError(409, 'Another request is still open (one at a time)');
@@ -953,6 +954,12 @@ export async function requestWithdrawal(userId, conversationId, b) {
 
   const approvers = [f.officiatingAdmin, ...f.signatories].filter((a) => a && sid(a) !== sid(userId));
   if (!approvers.length) throw new HttpError(409, 'There’s nobody to approve this');
+  // Approvers not yet ID-verified can approve only payouts within the unverified limit.
+  const ok = await verifiedSet(approvers);
+  const cap = groupUnverifiedCap(s);
+  if (amount + fee > cap && approvers.some((a) => !ok.has(sid(a)))) {
+    throw new HttpError(409, `Payouts above ${money(cap)} need every approver ID-verified. Ask for ${money(Math.max(0, cap - fee))} or less, or wait until they verify.`);
+  }
   const key = b.key ? String(b.key).slice(0, 80) : undefined;
   let w;
   try {
@@ -985,7 +992,11 @@ export async function decideWithdrawal(userId, withdrawalId, { decision, pin, de
   if (w.approvals.some((a) => sid(a.user) === sid(userId))) throw new HttpError(409, 'You’ve already decided');
   if (!['approve', 'reject'].includes(decision)) throw new HttpError(400, 'Approve or reject');
   const wallet = await requireWallet(userId, { withPin: true });
-  if (decision === 'approve' && !(await isVerified(userId))) throw new HttpError(403, 'Money only leaves the group with ID-verified approvals. Verify your ID (or wait for its review) to approve.');
+  if (decision === 'approve' && !(await isVerified(userId))) {
+    // Not ID-verified (yet): may approve payouts within the unverified limit only.
+    const cap = groupUnverifiedCap(await settings());
+    if (w.amount + (w.fee || 0) > cap) throw new HttpError(403, `Payouts above ${money(cap)} need your ID verified. Verify your ID (or wait for its review) to approve this one.`);
+  }
   await checkPin(wallet, pin);
   const at = new Date();
   const r = await GroupWithdrawal.updateOne(
