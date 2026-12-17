@@ -113,7 +113,8 @@ const moneyTxnSchema = new mongoose.Schema(
     // contribution: into a group item (from the wallet, or straight from M-Pesa)
     // group_withdrawal: from a group item to an M-Pesa number; group_send: to a member's wallet
     // group_refund: an item's money back to a contributor's wallet (termination)
-    kind: { type: String, enum: ['topup', 'send', 'withdrawal', 'commission_withdrawal', 'contribution', 'group_withdrawal', 'group_send', 'group_refund'], required: true },
+    // group_move: from a harambee or bill split into the group wallet (the money stays in the group)
+    kind: { type: String, enum: ['topup', 'send', 'withdrawal', 'commission_withdrawal', 'contribution', 'group_withdrawal', 'group_send', 'group_refund', 'group_move'], required: true },
     group: { type: ObjectId, ref: 'Conversation' },
     item: { type: ObjectId, ref: 'GroupItem' },
     source: { type: String, enum: ['wallet', 'mpesa'], default: undefined },

@@ -189,7 +189,7 @@ router.get(
   '/transactions',
   handle(async (req, res) => {
     const filter = {};
-    if (['topup', 'send', 'withdrawal', 'commission_withdrawal', 'contribution', 'group_withdrawal', 'group_send', 'group_refund'].includes(req.query.kind)) filter.kind = req.query.kind;
+    if (['topup', 'send', 'withdrawal', 'commission_withdrawal', 'contribution', 'group_withdrawal', 'group_send', 'group_refund', 'group_move'].includes(req.query.kind)) filter.kind = req.query.kind;
     if (['pending', 'processing', 'completed', 'failed', 'review'].includes(req.query.status)) filter.status = req.query.status;
     if (req.query.flag === 'name') filter.nameMismatch = true;
     if (req.query.user && mongoose.isValidObjectId(req.query.user)) filter.$or = [{ user: req.query.user }, { toUser: req.query.user }];

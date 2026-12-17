@@ -8,12 +8,12 @@ import {
   GROUP_FINANCE_UPDATE,
   OPEN_DISPUTE,
   card,
-  financeActive,
   financeMatters,
   financeOf,
   groupFor,
   has,
-  leadTitleOf,
+  leadTitle,
+  leadWord,
   namesOf,
   notify,
   objectId,
@@ -54,7 +54,7 @@ async function postSystem(conv, words) {
   broadcastMessage(message, conv);
 }
 const roleOf = (f, id) => (sid(f.officiatingAdmin) === sid(id) ? 'lead' : sid(f.treasurer) === sid(id) ? 'treasurer' : has(f.signatories, id) ? 'signatory' : null);
-const titleWord = (f) => (leadTitleOf(f) === 'officiating' ? 'officiating admin' : 'acting admin');
+const titleWord = (f) => leadWord(f); // 'officiating admin' only once payments are approved and their ID is verified
 const otherAdmins = (conv, userId, officialIds = []) =>
   conv.participants.filter((p) => p.role === 'admin' && sid(p.user) !== sid(userId) && !officialIds.includes(sid(p.user))).sort((a, b) => a.joinedAt - b.joinedAt);
 
@@ -107,8 +107,8 @@ export async function checkDeparture(conv, targetId, actorId, body = {}) {
     throw new HttpError(
       409,
       leaving
-        ? `You’re the ${titleWord(f)}: you can’t leave. Hand the role to another group admin first, or ask to leave with a reason (Group payments).`
-        : `${name(targetId)} is the ${titleWord(f)} and can’t be removed.`,
+        ? `You’re the ${await titleWord(f)}: you can’t leave. Hand the role to another group admin first, or ask to leave with a reason (Group payments).`
+        : `${name(targetId)} is the ${await titleWord(f)} and can’t be removed.`,
       undefined,
       'money_role'
     );
@@ -184,7 +184,7 @@ export async function checkRoleChange(conv, targetId, role) {
   const f = await GroupFinanceOf(conv);
   if (!f) return;
   if (role === 'member' && sid(f.officiatingAdmin) === sid(targetId) && financeMatters(f)) {
-    throw new HttpError(409, `They’re the ${titleWord(f)} and must stay an admin. They can hand the role over first.`, undefined, 'money_role');
+    throw new HttpError(409, `They’re the ${await titleWord(f)} and must stay an admin. They can hand the role over first.`, undefined, 'money_role');
   }
   if (role === 'admin' && sid(f.treasurer) === sid(targetId)) throw new HttpError(409, 'The treasurer can’t be a group admin (separation of duties).', undefined, 'money_role');
 }
@@ -195,7 +195,7 @@ export async function stepDownToActing(userId, conversationId) {
   const conv = await groupFor(conversationId, userId);
   const f = await financeOf(conv);
   if (sid(f.officiatingAdmin) !== sid(userId)) throw new HttpError(403, 'Only the officiating admin can step down');
-  if (leadTitleOf(f) !== 'officiating') throw new HttpError(409, 'You’re already the acting admin');
+  if ((await leadTitle(f)) !== 'officiating') throw new HttpError(409, 'You’re the acting admin already (you become officiating once payments are on and your ID is verified)');
   await GroupFinance.updateOne({ _id: f._id }, { $set: { leadTitle: 'acting' } });
   const name = await label([userId]);
   await card(conv, 'lead_stepped_down', `${name(userId)} stepped down as officiating admin and is now the acting admin until they hand the role to another group admin.`);
@@ -206,7 +206,7 @@ export async function proposeHandover(userId, conversationId, { to }) {
   const conv = await groupFor(conversationId, userId);
   const f = await financeOf(conv);
   if (sid(f.officiatingAdmin) !== sid(userId)) throw new HttpError(403, 'Only the admin in charge can hand the role over');
-  if (financeActive(f) && leadTitleOf(f) === 'officiating') throw new HttpError(409, 'Step down to acting admin first, then hand over');
+  if ((await leadTitle(f)) === 'officiating') throw new HttpError(409, 'Step down to acting admin first, then hand over');
   if (f.handover && f.handover.expiresAt > new Date()) throw new HttpError(409, 'A handover is already waiting for the admins');
   const target = objectId(to, 'admin');
   if (target === sid(userId)) throw new HttpError(400, 'Choose another admin');
@@ -215,7 +215,7 @@ export async function proposeHandover(userId, conversationId, { to }) {
   if ((await User.findById(target, 'official').lean())?.official) throw new HttpError(400, 'Choose a member of the group');
   await GroupFinance.updateOne({ _id: f._id }, { $set: { handover: { to: target, by: userId, at: new Date(), accepted: [], expiresAt: new Date(Date.now() + HANDOVER_MS) } } });
   const name = await label([userId, target]);
-  await card(conv, 'handover_proposed', `${name(userId)} (${titleWord(f)}) proposed ${name(target)} to take over. Every other group admin, ${name(target)} included, must accept within 72 hours.`);
+  await card(conv, 'handover_proposed', `${name(userId)} (${await titleWord(f)}) proposed ${name(target)} to take over. Every other group admin, ${name(target)} included, must accept within 72 hours.`);
   for (const p of otherAdmins(conv, userId)) emitToUser(p.user, GROUP_FINANCE_UPDATE, { conversationId: String(conv._id), handover: true });
   notify(conv);
 }
@@ -243,8 +243,8 @@ export async function respondHandover(userId, conversationId, { accept }) {
   const needed = otherAdmins(conv, h.by).map((p) => sid(p.user));
   if (!needed.every((id) => has(fresh.handover?.accepted, id))) return notify(conv);
   // Everyone agreed: hand over. (A signatory taking over leaves that role: separation of duties.)
-  const title = financeActive(fresh) ? 'officiating' : 'acting';
-  await GroupFinance.updateOne({ _id: f._id }, { $set: { officiatingAdmin: h.to, leadTitle: title }, $unset: { handover: 1 } });
+  await GroupFinance.updateOne({ _id: f._id }, { $set: { officiatingAdmin: h.to }, $unset: { handover: 1, leadTitle: 1 } });
+  const title = await leadTitle(await financeOf(conv)); // officiating only if payments are on and their ID is verified
   if (has(fresh.signatories, h.to)) await afterRoleLeft(conv, await financeOf(conv), h.to, 'signatory');
   await card(conv, 'handover_done', `${name(h.to)} is now the ${title} admin (every admin agreed). ${name(h.by)} is an ordinary admin again.`);
   notify(conv);
@@ -265,7 +265,7 @@ export async function requestLeadExit(userId, conversationId, b) {
   if (has(f.signatories, next.user)) await afterRoleLeft(conv, await financeOf(conv), next.user, 'signatory');
   await GroupDispute.create({ conversation: conv._id, raisedBy: userId, type: 'admin_exit', subject: { user: userId, role: 'lead', by: userId, leaveGroup: true }, description: reason, documents });
   const name = await label([userId, next.user]);
-  await card(conv, 'lead_exit', `${name(userId)} (${titleWord(f)}) asked to leave: “${reason}”. ${name(next.user)} is now the acting admin and adds their side to the dispute. The ChatApp team decides; withdrawals are paused until then.`);
+  await card(conv, 'lead_exit', `${name(userId)} (${await titleWord(f)}) asked to leave: “${reason}”. ${name(next.user)} is now the acting admin and adds their side to the dispute. The ChatApp team decides; withdrawals are paused until then.`);
   emitToUser(next.user, GROUP_FINANCE_UPDATE, { conversationId: String(conv._id), nowActing: true });
   tellAdmins('groups');
   notify(conv);
@@ -330,7 +330,11 @@ exitHooks.apply = async (conv, d, staffId, action) => {
     }
     if (d.subject?.leaveGroup) await takeOutOfGroup(conv, userId, { kind: d.type === 'role_exit' ? 'left' : 'removed', by: d.subject.by, note: d.description });
   }
-  if (d.type === 'admin_exit') await takeOutOfGroup(conv, userId, { kind: 'left', by: userId, note: d.description });
+  if (d.type === 'admin_exit') {
+    await takeOutOfGroup(conv, userId, { kind: 'left', by: userId, note: d.description });
+    // The one who took over is no longer only standing in: officiating once their ID is verified.
+    await GroupFinance.updateOne({ _id: f._id, leadTitle: 'acting' }, { $unset: { leadTitle: 1 } });
+  }
   if (d.type === 'member_removal' && action?.type === 'reinstate') {
     const fresh = await Conversation.findById(conv._id);
     if (fresh && !fresh.member(userId)) {

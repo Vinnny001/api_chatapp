@@ -40,6 +40,9 @@ export function verificationView(v) {
   };
 }
 
+/** Set by finance.js (no circular import): tells groups whose admin in charge just got verified. */
+export const verificationHooks = { approved: null };
+
 export const isVerified = async (userId) => !!(await RoleVerification.exists({ user: userId, status: 'approved' }));
 
 export async function verifiedSet(userIds) {
@@ -137,5 +140,6 @@ export async function reviewVerification(staffId, userId, { decision, note }) {
     });
   }
   emitToUser(userId, VERIFICATION_UPDATE, {});
+  if (status === 'approved') await verificationHooks.approved?.(userId).catch((e) => console.error('[verification] hook', e.message));
   return v;
 }

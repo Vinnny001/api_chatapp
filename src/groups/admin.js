@@ -6,7 +6,7 @@ import { logAction } from '../staff.js';
 import { ACCOUNTS } from '../money/ledger.js';
 import { MoneyAccount, Wallet } from '../money/models.js';
 import { readDoc, sendDoc } from './docs.js';
-import { DISPUTE_LABELS, financeOf, groupLimit, leadTitleOf, resolveDispute, reviewFinance } from './finance.js';
+import { DISPUTE_LABELS, financeOf, groupLimit, leadTitle, resolveDispute, reviewFinance } from './finance.js';
 import { bringChatApp, sendAsChatApp } from './membership.js';
 import { Contribution, GroupDispute, GroupFinance, GroupItem, GroupVote, GroupWithdrawal, RoleVerification, SecureDoc } from './models.js';
 import { reviewVerification } from './verification.js';
@@ -280,7 +280,7 @@ router.get(
       finance: {
         state: f.state,
         officiatingAdmin: who(f.officiatingAdmin),
-        leadTitle: leadTitleOf(f),
+        leadTitle: await leadTitle(f),
         treasurer: who(f.treasurer),
         signatories: f.signatories.map(who),
         rolesState: f.rolesState,

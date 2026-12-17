@@ -144,7 +144,8 @@ const groupVoteSchema = new mongoose.Schema(
 const groupItemSchema = new mongoose.Schema(
   {
     conversation: { type: ObjectId, ref: 'Conversation', required: true, index: true },
-    type: { type: String, enum: ['harambee', 'chama', 'bill'], required: true },
+    // wallet: the group wallet, one per group (members send to it any time payments are on)
+    type: { type: String, enum: ['harambee', 'chama', 'bill', 'wallet'], required: true },
     // chama: pending (waiting for every member to accept) → active
     status: { type: String, enum: ['pending', 'active', 'completed', 'terminated'], default: 'active', index: true },
     title: { type: String, required: true, maxlength: 50 },
@@ -153,7 +154,14 @@ const groupItemSchema = new mongoose.Schema(
     purpose: String,
     target: Number,
     deadline: Date,
+    // Where the money goes (harambee and bill split), shown to everyone who pays:
+    //   wallet: the group wallet · member: a member's ChatApp wallet · destination: a registered M-Pesa number
     beneficiary: { type: { _id: false, kind: String, user: ObjectId, destination: ObjectId, name: String }, default: undefined },
+    // Move it there automatically once complete (group wallet or a member's wallet only). Otherwise
+    // the treasurer pays it out (admin + signatories approve), or moves it to the group wallet
+    // (treasurer and the admin in charge agree; signatories aren't needed, the money stays in the group).
+    autoTransfer: { type: Boolean, default: undefined },
+    transfer: { type: { _id: false, status: String, at: Date, amount: Number, txn: ObjectId, note: String }, default: undefined }, // waiting | done | failed
     mode: { type: String, enum: ['all_or_nothing', 'keep'], default: undefined },
     // chama
     amount: Number, // per member per round
@@ -185,6 +193,8 @@ const groupItemSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+groupItemSchema.index({ conversation: 1 }, { unique: true, partialFilterExpression: { type: 'wallet' }, name: 'one_wallet_per_group' });
+
 const contributionSchema = new mongoose.Schema(
   {
     item: { type: ObjectId, ref: 'GroupItem', required: true, index: true },
@@ -214,7 +224,7 @@ const groupWithdrawalSchema = new mongoose.Schema(
     fee: { type: Number, default: 0 }, // ChatApp's commission when money leaves ChatApp
     destination: {
       _id: false,
-      kind: { type: String, enum: ['member', 'mpesa'], required: true },
+      kind: { type: String, enum: ['member', 'mpesa', 'wallet'], required: true }, // wallet: moved into the group wallet
       user: ObjectId,
       phone: String,
       name: String,
@@ -222,7 +232,7 @@ const groupWithdrawalSchema = new mongoose.Schema(
     },
     reason: { type: String, required: true },
     document: { type: ObjectId, ref: 'SecureDoc' },
-    approvers: { type: [ObjectId], required: true }, // who must approve (admin + signatories)
+    approvers: { type: [ObjectId], required: true }, // who must approve (admin + signatories; for a move to the group wallet, the treasurer or the admin in charge)
     approvals: { type: [{ _id: false, user: ObjectId, decision: String, at: Date, device: String }], default: [] },
     // requested → approved → (waiting: new number delay) → executing → done; rejected | expired | failed
     status: { type: String, enum: ['requested', 'waiting', 'executing', 'done', 'rejected', 'expired', 'failed'], default: 'requested', index: true },

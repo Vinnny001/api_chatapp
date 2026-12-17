@@ -292,11 +292,17 @@ export async function groupStatement(userId, conv, q) {
       case 'refund':
         details = 'Payment reversed: M-Pesa didn’t pay it';
         break;
+      case 'group_move':
+        details = r.delta < 0 ? `Moved to the group wallet · ${t.note || ''}` : `Moved in from ${iName.get(String(t.item)) || 'a collection'}`;
+        break;
       default:
         details = r.type;
     }
-    if (r.delta > 0) moneyIn += r.delta;
-    else moneyOut -= r.delta;
+    // (A move into the group wallet stays in the group: not money in or out.)
+    if (r.type !== 'group_move') {
+      if (r.delta > 0) moneyIn += r.delta;
+      else moneyOut -= r.delta;
+    }
     return [fmtTime(r.at), item, details, t.ref || shortRef(r.txn), r.delta > 0 ? kes(r.delta) : '', r.delta < 0 ? kes(-r.delta) : '', kes(r.balance)];
   });
 
@@ -307,7 +313,7 @@ export async function groupStatement(userId, conv, q) {
       const mine = rows.filter((r) => r.account === a);
       return [
         i.title,
-        { harambee: 'Harambee', chama: 'Chama', bill: 'Bill split' }[i.type] || i.type,
+        { harambee: 'Harambee', chama: 'Chama', bill: 'Bill split', wallet: 'Group wallet' }[i.type] || i.type,
         { active: 'Active', pending: 'Waiting', completed: 'Completed', terminated: 'Ended' }[i.status] || i.status,
         kes(openingOf.get(a) || 0),
         kes(mine.filter((r) => r.delta > 0).reduce((n, r) => n + r.delta, 0)),

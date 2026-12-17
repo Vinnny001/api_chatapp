@@ -9,7 +9,7 @@ import { MpesaServiceError, requestStk } from '../money/mpesa.js';
 import { checkPin, dispatchPayout, groupUnverifiedCap, kenyan, money, moneyHooks, requireWallet, settings, tell, walletOf, withdrawalFee } from '../money/service.js';
 import { ownDocs } from './docs.js';
 import { Contribution, GroupDispute, GroupFinance, GroupItem, GroupVote, GroupWithdrawal, HistoryRequest } from './models.js';
-import { isVerified, verifiedSet } from './verification.js';
+import { isVerified, verificationHooks, verifiedSet } from './verification.js';
 
 // Group finance (Changa spec 6 to 13). The server decides everything: who may do what, votes,
 // limits, balances. A group is a normal chat until:
@@ -120,8 +120,15 @@ export async function financeOf(conv) {
 
 export const isOfficiating = (f, userId) => !!f.officiatingAdmin && sid(f.officiatingAdmin) === sid(userId);
 export const financeActive = (f) => f.state === 'active_locked' || f.state === 'active';
-/** The admin in charge is "acting" until payments are approved, then "officiating" (unless they stepped down). */
-export const leadTitleOf = (f) => f.leadTitle || (financeActive(f) ? 'officiating' : 'acting');
+/**
+ * The admin in charge is "acting" until payments are approved AND their ID is verified; only then
+ * "officiating". leadTitle 'acting' is stored when they step down (or take over after a leader
+ * asked to leave): they stay acting until they hand over or the team decides.
+ */
+export const leadTitleOf = (f, leadVerified) => (f.leadTitle === 'acting' || !financeActive(f) || !leadVerified ? 'acting' : 'officiating');
+export const leadTitle = async (f) => leadTitleOf(f, !!f.officiatingAdmin && (await isVerified(f.officiatingAdmin)));
+/** "officiating admin" or "acting admin", for cards. */
+export const leadWord = async (f) => `${await leadTitle(f)} admin`;
 /** Payments asked for, on, or ever used: the money rules on leaving and roles apply. */
 export const financeMatters = (f) => !!f && (f.state !== 'off' || !!f.historyStartedAt);
 
@@ -155,6 +162,91 @@ export async function potOf(conversationId) {
   if (!ids.length) return 0;
   const r = await MoneyAccount.aggregate([{ $match: { _id: { $in: ids.map((i) => ACCOUNTS.item(i._id)) } } }, { $group: { _id: null, n: { $sum: '$balance' } } }]);
   return r[0]?.n || 0;
+}
+
+/** The group wallet: one per group, made when payments are first approved (or on first use). */
+export async function walletItemOf(conv, f) {
+  const found = await GroupItem.findOne({ conversation: conv._id, type: 'wallet' });
+  if (found || !financeActive(f)) return found;
+  try {
+    return await GroupItem.create({ conversation: conv._id, type: 'wallet', title: 'Group wallet', createdBy: f.officiatingAdmin || conv.createdBy, status: 'active' });
+  } catch (e) {
+    if (e.code !== 11000) throw e;
+    return GroupItem.findOne({ conversation: conv._id, type: 'wallet' });
+  }
+}
+
+/** Where an item's money goes, in words members see when they pay. */
+export function payToText(item) {
+  const b = item.beneficiary;
+  if (!b) return '';
+  const where = b.kind === 'wallet' ? 'the group wallet' : b.kind === 'member' ? `${b.name}’s ChatApp wallet` : `${b.name} (M-Pesa)`;
+  if (item.autoTransfer && b.kind !== 'destination') return `${where}, automatically once complete`;
+  return b.kind === 'wallet' ? `${where}: the treasurer moves it once complete (the admin in charge agrees)` : `${where}: the treasurer pays it once complete (the admin and signatories approve)`;
+}
+
+/** Moves money between two items of the same group (into the group wallet). No fee: it stays in the group. */
+async function moveToWallet(conv, item, wallet, amount, { actor, note }) {
+  let t;
+  await inTransaction(async (session) => {
+    [t] = await MoneyTxn.create([{ kind: 'group_move', status: 'completed', user: actor, amount, group: conv._id, item: item._id, note: String(note || '').slice(0, 140), completedAt: new Date() }], { session });
+    await post(session, { txn: t._id, type: 'group_move', actor, lines: [{ from: ACCOUNTS.item(item._id), to: ACCOUNTS.item(wallet._id), amount }] });
+  });
+  return t;
+}
+
+/**
+ * A complete harambee or bill split set to move its money automatically: into the group wallet
+ * (any time), or to a member's ChatApp wallet (not while a dispute or vote is open, the group is
+ * paused, or a payout from it is waiting: the sweeper tries again). M-Pesa numbers are always
+ * paid by the treasurer with approvals.
+ */
+export async function settleItem(itemId) {
+  const item = await GroupItem.findById(itemId);
+  if (!item || !item.autoTransfer || !['completed', 'terminated'].includes(item.status) || item.transfer?.status === 'done' || item.transfer?.status === 'failed') return;
+  if (item.status === 'terminated' && item.termination?.reason !== 'goal_achieved') return;
+  const conv = await Conversation.findById(item.conversation);
+  if (!conv) return;
+  const f = await financeOf(conv);
+  const b = item.beneficiary || {};
+  const balance = await itemBalance(item._id);
+  const done = async (set, words) => {
+    const r = await GroupItem.updateOne({ _id: item._id, 'transfer.status': { $nin: ['done', 'failed'] } }, { $set: { transfer: { ...set, at: new Date() } } });
+    if (r.modifiedCount && words) await card(conv, 'item_transfer', words, { item: String(item._id), ...(set.amount && { amount: set.amount }) });
+    notify(conv);
+  };
+  if (balance <= 0) return done({ status: 'done', amount: 0 });
+  // (Never over a finished one: two settles at once, the second finds nothing left.)
+  const wait = () => GroupItem.updateOne({ _id: item._id, 'transfer.status': { $nin: ['done', 'failed', 'waiting'] } }, { $set: { transfer: { status: 'waiting', at: new Date() } } });
+  if (await GroupWithdrawal.exists({ item: item._id, status: { $in: OPEN_WITHDRAWAL } })) return wait();
+  try {
+    if (b.kind === 'wallet') {
+      const wallet = await walletItemOf(conv, f);
+      if (!wallet) return wait();
+      const t = await moveToWallet(conv, item, wallet, balance, { actor: item.createdBy, note: `Automatic: ${item.title} complete` });
+      return done({ status: 'done', amount: balance, txn: t._id }, `${money(balance)} from ${item.title} moved to the group wallet automatically, as set when it started.`);
+    }
+    if (b.kind === 'member') {
+      if ((await freeze(conv._id)).frozen || memberIds(conv).length < 3) return wait();
+      const w = conv.member(b.user) ? await walletOf(b.user) : null;
+      if (!w) {
+        return done(
+          { status: 'failed', note: 'The receiver left the group or turned payments off' },
+          `${item.title} couldn’t be paid to ${b.name} automatically: they left the group or turned payments off. ${money(balance)} stays in ${item.title}; the treasurer can pay it out (with approvals) or move it to the group wallet.`
+        );
+      }
+      let t;
+      await inTransaction(async (session) => {
+        [t] = await MoneyTxn.create([{ kind: 'group_send', status: 'completed', user: item.createdBy, toUser: b.user, amount: balance, group: conv._id, item: item._id, note: `Automatic: ${item.title} complete`.slice(0, 140), completedAt: new Date() }], { session });
+        await post(session, { txn: t._id, type: 'group_send', actor: item.createdBy, lines: [{ from: ACCOUNTS.item(item._id), to: ACCOUNTS.user(b.user), amount: balance }] });
+      });
+      tell(b.user, { received: { amount: balance, group: String(conv._id) } });
+      return done({ status: 'done', amount: balance, txn: t._id }, `${money(balance)} from ${item.title} was sent to ${b.name}’s ChatApp wallet automatically, as set when it started.`);
+    }
+  } catch (e) {
+    if (!(e instanceof InsufficientFunds)) console.error('[group finance] settle', String(item._id), e.message);
+    return wait();
+  }
 }
 
 /**
@@ -203,19 +295,29 @@ function itemView(item, { balance, viewerId, officiating, mine, contributors, na
     myPaid: mine.reduce((n, c) => n + c.amount, 0),
     myContributions: mine.map((c) => ({ amount: c.amount, visibility: c.visibility, round: c.round ?? null, at: c.createdAt, status: c.status })),
   };
+  // VIS-03/04: public names for all; "only admin knows" for the admin in charge; anonymous for nobody.
+  const listOf = (list) =>
+    list.map((c) => {
+      const self = sid(c.user) === sid(viewerId);
+      const show = c.visibility === 'public' || (c.visibility === 'admin_only' && officiating) || self;
+      return { name: show ? names.get(sid(c.user)) || 'Member' : c.visibility === 'anonymous' ? 'Anonymous' : 'Someone', amount: show || c.visibility === 'public' ? c.amount : null, visibility: c.visibility, self, at: c.createdAt };
+    });
+  if (item.type === 'harambee' || item.type === 'bill') {
+    Object.assign(v, {
+      beneficiary: item.beneficiary ? { kind: item.beneficiary.kind, name: item.beneficiary.kind === 'wallet' ? 'Group wallet' : item.beneficiary.name, user: item.beneficiary.user ? String(item.beneficiary.user) : null } : null,
+      autoTransfer: !!item.autoTransfer,
+      payTo: payToText(item), // where the money goes, as members see it before paying
+      transfer: item.transfer ? { status: item.transfer.status, amount: item.transfer.amount || 0, at: item.transfer.at, note: item.transfer.note || '' } : null,
+    });
+  }
+  if (item.type === 'wallet') v.contributorList = listOf(contributors.slice(0, 30));
   if (item.type === 'harambee') {
     Object.assign(v, {
       purpose: item.purpose,
       target: item.target,
       deadline: item.deadline,
       mode: item.mode,
-      beneficiary: item.beneficiary ? { kind: item.beneficiary.kind, name: item.beneficiary.name, user: item.beneficiary.user ? String(item.beneficiary.user) : null } : null,
-      // VIS-03/04: public names for all; "only admin knows" for the officiating admin; anonymous for nobody.
-      contributorList: contributors.map((c) => {
-        const self = sid(c.user) === sid(viewerId);
-        const show = c.visibility === 'public' || (c.visibility === 'admin_only' && officiating) || self;
-        return { name: show ? names.get(sid(c.user)) || 'Member' : c.visibility === 'anonymous' ? 'Anonymous' : 'Someone', amount: show || c.visibility === 'public' ? c.amount : null, visibility: c.visibility, self, at: c.createdAt };
-      }),
+      contributorList: listOf(contributors),
     });
   }
   if (item.type === 'chama') {
@@ -254,11 +356,16 @@ export async function financeView(conv, userId) {
   const me = conv.member(userId);
   const ids = memberIds(conv);
   const officiating = isOfficiating(f, userId);
+  const groupWallet = await walletItemOf(conv, f);
   const [wallet, verified, fz, items, votes, withdrawals, disputes, historyReq] = await Promise.all([
     walletOf(userId),
     verifiedSet([userId, f.officiatingAdmin, f.treasurer, ...f.signatories].filter(Boolean)),
     freeze(conv._id),
-    GroupItem.find({ conversation: conv._id }).sort({ createdAt: -1 }).limit(60).lean(),
+    GroupItem.find({ conversation: conv._id, type: { $ne: 'wallet' } })
+      .sort({ createdAt: -1 })
+      .limit(60)
+      .lean()
+      .then((list) => (groupWallet ? [groupWallet.toObject(), ...list] : list)),
     GroupVote.find({ conversation: conv._id, $or: [{ status: 'open' }, { 'result.at': { $gte: new Date(Date.now() - 7 * 24 * HOUR) } }] }).sort({ createdAt: -1 }).limit(20).lean(),
     GroupWithdrawal.find({ conversation: conv._id }).sort({ createdAt: -1 }).limit(20).lean(),
     GroupDispute.find({ conversation: conv._id, $or: [{ status: { $in: OPEN_DISPUTE } }, { raisedBy: userId }] }).sort({ createdAt: -1 }).limit(10).lean(),
@@ -300,7 +407,7 @@ export async function financeView(conv, userId) {
   });
 
   const roleOf = (id) => (sid(id) === sid(f.treasurer) ? 'treasurer' : has(f.signatories, id) ? 'signatory' : null);
-  const openWithdrawal = withdrawals.find((w) => OPEN_WITHDRAWAL.includes(w.status));
+  const openWithdrawal = withdrawals.find((w) => OPEN_WITHDRAWAL.includes(w.status) && w.destination.kind !== 'wallet');
   const canRequest = [];
   if (f.state !== 'active') canRequest.push(f.state === 'active_locked' ? 'Withdrawals unlock when the treasurer and signatories are approved' : 'Group payments aren’t on yet');
   if (ids.length < 3) canRequest.push('Payments paused: a group needs at least 3 members');
@@ -317,7 +424,7 @@ export async function financeView(conv, userId) {
     frozen: fz.frozen,
     openDisputes: fz.disputes,
     officiatingAdmin: person(f.officiatingAdmin),
-    leadTitle: leadTitleOf(f), // acting | officiating
+    leadTitle: leadTitleOf(f, !!f.officiatingAdmin && verified.has(sid(f.officiatingAdmin))), // acting | officiating (verified)
     handover:
       f.handover && f.handover.expiresAt > new Date()
         ? (() => {
@@ -348,8 +455,9 @@ export async function financeView(conv, userId) {
     destinations: f.destinations.map((d) => ({ id: String(d._id), phone: d.phone, accountName: d.accountName, label: d.label || '' })),
     review: f.review?.decision === 'reject' && f.state === 'off' ? { note: f.review.note, at: f.review.at } : null,
     pot: itemsOut.reduce((n, i) => n + i.balance, 0),
-    items: itemsOut,
-    activeCount: items.filter((i) => i.status === 'active' || i.status === 'pending').length,
+    wallet: itemsOut.find((i) => i.type === 'wallet') || null, // the group wallet (once payments are on)
+    items: itemsOut.filter((i) => i.type !== 'wallet'),
+    activeCount: items.filter((i) => i.type !== 'wallet' && (i.status === 'active' || i.status === 'pending')).length,
     votes: votes.map((v) => ({
       id: String(v._id),
       type: v.type,
@@ -370,6 +478,7 @@ export async function financeView(conv, userId) {
       .map((w) => ({
         id: String(w._id),
         item: String(w.item),
+        move: w.destination.kind === 'wallet', // into the group wallet (treasurer and the admin in charge only)
         amount: w.amount,
         fee: w.fee || 0,
         destination: { kind: w.destination.kind, name: w.destination.kind === 'member' ? names.get(sid(w.destination.user)) || 'Member' : w.destination.name, phone: w.destination.phone ? `${w.destination.phone.slice(0, 7)}•••${w.destination.phone.slice(-2)}` : null, registered: w.destination.registered !== false },
@@ -416,6 +525,9 @@ export async function financeView(conv, userId) {
       // an open request of mine to step down or leave (with the ChatApp team)
       exitPending: disputes.some((d) => ['role_exit', 'admin_exit'].includes(d.type) && sid(d.subject?.user) === sid(userId) && OPEN_DISPUTE.includes(d.status)),
       role: roleOf(userId),
+      // Move a harambee's or bill's money into the group wallet: the treasurer or the admin in charge
+      // asks, the other agrees (both must be in place).
+      canMove: financeActive(f) && !!f.treasurer && !!f.officiatingAdmin && (officiating || sid(f.treasurer) === sid(userId)),
     },
     members: await (async () => {
       const [wallets, ok] = await Promise.all([Wallet.find({ user: { $in: ids }, status: 'active' }, 'user').lean(), verifiedSet(ids)]);
@@ -570,7 +682,7 @@ export async function requestFinance(userId, conversationId, b) {
   }
   const names = await namesOf([userId]);
   const lim = await groupLimit(conv, await financeOf(conv));
-  await card(conv, 'finance_requested', `${names.get(sid(userId))} (officiating admin) asked to turn on group payments. Open the vote to Allow or Disallow. It closes in 72 hours and needs more than 25% of members to allow.${lim.limited ? ` ${limitText(lim)}` : ''}`);
+  await card(conv, 'finance_requested', `${names.get(sid(userId))} (acting admin) asked to turn on group payments. Open the vote to Allow or Disallow. It closes in 72 hours and needs more than 25% of members to allow.${lim.limited ? ` ${limitText(lim)}` : ''}`);
   notify(conv);
   return financeView(conv, userId);
 }
@@ -587,17 +699,19 @@ export async function reviewFinance(staffId, conversationId, { decision, note })
   const approve = decision === 'approve';
   await GroupFinance.updateOne(
     { _id: f._id, state: 'platform_review' },
-    { $set: { state: approve ? 'active_locked' : 'off', review: { by: staffId, at: new Date(), decision, note: why }, ...(approve && { leadTitle: 'officiating' }), ...(approve && !f.historyStartedAt && { historyStartedAt: new Date() }) } }
+    { $set: { state: approve ? 'active_locked' : 'off', review: { by: staffId, at: new Date(), decision, note: why }, ...(approve && !f.historyStartedAt && { historyStartedAt: new Date() }) } }
   );
-  const lim = approve ? await groupLimit(conv, await financeOf(conv)) : null;
+  const fresh = await financeOf(conv);
+  if (approve) await walletItemOf(conv, fresh);
+  const lim = approve ? await groupLimit(conv, fresh) : null;
+  const word = await leadWord(fresh);
+  const verifiedLead = word === 'officiating admin';
   await card(
     conv,
     'platform_review',
-    approve && lim.limited
-      ? `The ChatApp team approved group payments. The officiating admin can now start harambees, chamas and bill splits, and members can contribute. ${limitText(lim)}`
-      : approve
-      ? 'The ChatApp team approved group payments. The officiating admin can now start harambees, chamas and bill splits, and members can contribute. Withdrawals unlock once a treasurer and signatories are voted in.'
-      : `The ChatApp team didn’t approve group payments: ${why}. The officiating admin can fix this and ask again.`
+    approve
+      ? `The ChatApp team approved group payments. Members can now send money to the group wallet, and the ${word} can start harambees, chamas and bill splits.${verifiedLead ? '' : ' They become the officiating admin once their ID is verified.'} ${lim.limited ? limitText(lim) : 'Withdrawals unlock once a treasurer and signatories are voted in.'}`
+      : `The ChatApp team didn’t approve group payments: ${why}. The ${word} can fix this and ask again.`
   );
   if (f.officiatingAdmin) emitToUser(f.officiatingAdmin, GROUP_FINANCE_UPDATE, { conversationId: String(conv._id) });
   notify(conv);
@@ -693,7 +807,26 @@ export async function createItem(userId, conversationId, b) {
       const d = f.destinations.id(ben.destination);
       if (!d) throw new HttpError(400, 'Choose one of the group’s registered withdrawal numbers');
       doc.beneficiary = { kind: 'destination', destination: d._id, name: d.accountName };
-    } else throw new HttpError(400, 'Choose who receives the money');
+    } else if (ben.kind !== 'wallet') throw new HttpError(400, 'Choose where the money goes');
+  }
+  if (type === 'harambee' || type === 'bill') {
+    // Where the money goes: the group wallet by default (always for a bill unless chosen otherwise).
+    const ben = b.beneficiary || {};
+    if (type === 'bill') {
+      if (ben.kind === 'member') {
+        const id = objectId(ben.user, 'receiver');
+        if (!members.includes(id)) throw new HttpError(400, 'The receiver must be in the group');
+        await optedIn([id]);
+        doc.beneficiary = { kind: 'member', user: id, name: (await walletOf(id)).fullName };
+      } else if (ben.kind === 'destination') {
+        const d = f.destinations.id(ben.destination);
+        if (!d) throw new HttpError(400, 'Choose one of the group’s registered withdrawal numbers');
+        doc.beneficiary = { kind: 'destination', destination: d._id, name: d.accountName };
+      }
+    }
+    if (!doc.beneficiary) doc.beneficiary = { kind: 'wallet', name: 'Group wallet' };
+    // Automatic only to ChatApp wallets (the group's or a member's); a bill to the group wallet is automatic unless turned off.
+    doc.autoTransfer = doc.beneficiary.kind !== 'destination' && (b.autoTransfer === true || (b.autoTransfer === undefined && type === 'bill' && doc.beneficiary.kind === 'wallet'));
   }
   if (type === 'chama') {
     doc.amount = wholeKes(b.amount, 100, 1_000_000, 'Contribution');
@@ -720,9 +853,9 @@ export async function createItem(userId, conversationId, b) {
   const item = await GroupItem.create(doc);
   const who = names.get(sid(userId)) || 'The officiating admin';
   const line = {
-    harambee: () => `${who} started a harambee: ${title}. Target ${money(doc.target)} by ${doc.deadline.toLocaleDateString('en-KE', { timeZone: 'Africa/Nairobi', day: 'numeric', month: 'short' })}${doc.mode === 'all_or_nothing' ? ' (all or nothing: refunds if the target is missed)' : ''}.`,
+    harambee: () => `${who} started a harambee: ${title}. Target ${money(doc.target)} by ${doc.deadline.toLocaleDateString('en-KE', { timeZone: 'Africa/Nairobi', day: 'numeric', month: 'short' })}${doc.mode === 'all_or_nothing' ? ' (all or nothing: refunds if the target is missed)' : ''}. The money goes to ${payToText(doc)}.`,
     chama: () => `${who} started a chama: ${title}. ${money(doc.amount)} ${doc.frequency} from ${doc.members?.length} members. Every member must accept before it starts.`,
-    bill: () => `${who} split a bill: ${title}, ${money(doc.total)}. Each share is ${money(doc.share)}${doc.rounding ? ` (rounded up by ${money(doc.rounding)} in total)` : ''}, paid into the group pot.`,
+    bill: () => `${who} split a bill: ${title}, ${money(doc.total)}. Each share is ${money(doc.share)}${doc.rounding ? ` (rounded up by ${money(doc.rounding)} in total)` : ''}. The money goes to ${payToText(doc)}.`,
   }[type]();
   await card(conv, 'item_created', line, { item: String(item._id), amount: doc.target || doc.amount || doc.total });
   notify(conv);
@@ -775,6 +908,8 @@ export async function contribute(userId, itemId, b) {
   if (item.type === 'harambee') {
     if (item.deadline < new Date()) throw new HttpError(409, 'This harambee has passed its deadline');
     amount = wholeKes(b.amount, 10, 250_000, 'Amount');
+  } else if (item.type === 'wallet') {
+    amount = wholeKes(b.amount, 10, 250_000, 'Amount'); // anyone in the group, any time payments are on
   } else if (item.type === 'chama') {
     if (!has(item.members, userId)) throw new HttpError(403, 'You’re not a member of this chama');
     round = item.round;
@@ -802,7 +937,7 @@ export async function contribute(userId, itemId, b) {
       'group_limit'
     );
   }
-  const visibility = item.type === 'harambee' && ['admin_only', 'anonymous'].includes(b.visibility) ? b.visibility : 'public'; // VIS-07
+  const visibility = ['harambee', 'wallet'].includes(item.type) && ['admin_only', 'anonymous'].includes(b.visibility) ? b.visibility : 'public'; // VIS-07
   const key = b.key ? String(b.key).slice(0, 80) : undefined;
   if (key) {
     const again = await MoneyTxn.findOne({ user: userId, idempotencyKey: key, kind: 'contribution' });
@@ -868,7 +1003,12 @@ async function afterContribution(c, conv) {
   await GroupItem.updateOne({ _id: item._id }, { $inc: { raised: c.amount, contributors: first ? 1 : 0 } });
   const names = await namesOf([c.user]);
   const who = names.get(sid(c.user)) || 'A member';
-  if (item.type === 'harambee') {
+  if (item.type === 'wallet') {
+    await card(conv, 'contribution', c.visibility === 'public' ? `${who} sent ${money(c.amount)} to the group wallet.` : 'Someone sent money to the group wallet.', {
+      item: String(item._id),
+      ...(c.visibility === 'public' && { amount: c.amount, from: c.user }),
+    });
+  } else if (item.type === 'harambee') {
     // VIS-05: a private or anonymous gift shows no name and no amount.
     await card(conv, 'contribution', c.visibility === 'public' ? `${who} contributed ${money(c.amount)} to ${item.title}.` : `Someone has contributed to ${item.title}.`, {
       item: String(item._id),
@@ -877,7 +1017,8 @@ async function afterContribution(c, conv) {
     const raised = (item.raised || 0) + c.amount;
     if (raised >= item.target && item.status === 'active') {
       await GroupItem.updateOne({ _id: item._id, status: 'active' }, { $set: { status: 'completed', completedAt: new Date() } });
-      await card(conv, 'item_completed', `${item.title} reached its target of ${money(item.target)}. The treasurer can now release it to ${item.beneficiary?.name || 'the beneficiary'} (with approvals).`, { item: String(item._id) });
+      await card(conv, 'item_completed', `${item.title} reached its target of ${money(item.target)}.${item.autoTransfer ? '' : ` The money goes to ${payToText(item)}.`}`, { item: String(item._id) });
+      await settleItem(item._id);
     }
   } else if (item.type === 'chama') {
     await card(conv, 'contribution', `${who} paid round ${(c.round ?? 0) + 1} of ${item.title} (${money(c.amount)}).`, { item: String(item._id), amount: c.amount, from: c.user });
@@ -894,7 +1035,8 @@ async function afterContribution(c, conv) {
     const sharesIn = (fresh.participants || []).every((p) => payers.has(sid(p)));
     if (sharesIn && !(fresh.openBalance > 0) && fresh.status === 'active') {
       await GroupItem.updateOne({ _id: item._id, status: 'active' }, { $set: { status: 'completed', completedAt: new Date() } });
-      await card(conv, 'item_completed', `Every share of ${item.title} is paid. The treasurer can now pay the bill (with approvals).`, { item: String(item._id) });
+      await card(conv, 'item_completed', `Every share of ${item.title} is paid.${item.autoTransfer ? '' : ` The money goes to ${payToText(item)}.`}`, { item: String(item._id) });
+      await settleItem(item._id);
     }
   }
   notify(conv);
@@ -922,6 +1064,7 @@ export async function terminateItem(userId, itemId, b) {
   const conv = await groupFor(item.conversation, userId);
   const f = await financeOf(conv);
   if (!isOfficiating(f, userId)) throw new HttpError(403, 'Only the officiating admin can terminate'); // TRM-01
+  if (item.type === 'wallet') throw new HttpError(409, 'The group wallet can’t be terminated');
   if (!['pending', 'active'].includes(item.status)) throw new HttpError(409, 'Only active items can be terminated');
   if (await GroupDispute.exists({ item: item._id, status: { $in: OPEN_DISPUTE } })) throw new HttpError(409, 'There’s an open dispute about this item'); // TRM-07
   const reason = String(b.reason || '');
@@ -941,11 +1084,12 @@ export async function terminateItem(userId, itemId, b) {
   await card(
     conv,
     'item_terminated',
-    `${item.title} was terminated by the officiating admin. Reason: ${label}${explanation ? ` (${explanation})` : ''}.${
-      held ? (refunds ? ` ${money(held)} will be refunded to the people who paid, after 24 hours. Any member can raise a dispute before then to stop it.` : ` ${money(held)} stays in the pot for release to the beneficiary.`) : ''
+    `${item.title} was terminated by the ${await leadWord(f)}. Reason: ${label}${explanation ? ` (${explanation})` : ''}.${
+      held ? (refunds ? ` ${money(held)} will be refunded to the people who paid, after 24 hours. Any member can raise a dispute before then to stop it.` : ` ${money(held)} goes to ${payToText(item) || 'the beneficiary'}.`) : ''
     }`,
     { item: String(item._id) }
   );
+  if (reason === 'goal_achieved') await settleItem(item._id);
   notify(conv);
 }
 
@@ -993,7 +1137,56 @@ async function resumeHeldRefunds(conversationId) {
 
 // ---------------------------------------------------------------- withdrawals (9, 12.6)
 
+/**
+ * Move a harambee's or bill split's money into the group wallet. The money stays in the group, so
+ * only the treasurer and the admin in charge decide: either asks, the other approves (no
+ * signatories, no fee). Not blocked by disputes or the gap between withdrawals.
+ */
+export async function requestMove(userId, conversationId, b) {
+  const conv = await groupFor(conversationId, userId);
+  const f = await financeOf(conv);
+  if (!financeActive(f)) throw new HttpError(409, 'Group payments aren’t on');
+  if (!f.treasurer || !f.officiatingAdmin) throw new HttpError(409, 'Moving money to the group wallet needs both a treasurer and an admin in charge');
+  const lead = isOfficiating(f, userId);
+  if (!lead && sid(f.treasurer) !== sid(userId)) throw new HttpError(403, 'Only the treasurer or the admin in charge can move money to the group wallet');
+  await requireWallet(userId);
+  const item = await GroupItem.findOne({ _id: objectId(b.item, 'item'), conversation: conv._id });
+  if (!item || !['harambee', 'bill'].includes(item.type)) throw new HttpError(400, 'Choose a harambee or bill split');
+  if (item.status === 'active' && item.type === 'harambee' && item.mode === 'all_or_nothing') throw new HttpError(409, 'An all-or-nothing harambee can be moved only once it reaches its target');
+  if (item.refund && item.refund.status !== 'done') throw new HttpError(409, 'Its refunds aren’t finished');
+  if (await GroupWithdrawal.exists({ item: item._id, status: { $in: OPEN_WITHDRAWAL } })) throw new HttpError(409, 'There’s already an open request for this one');
+  const balance = await itemBalance(item._id);
+  if (balance <= 0) throw new HttpError(409, `${item.title} holds nothing to move`);
+  const amount = b.amount == null || b.amount === '' ? balance : wholeKes(b.amount, 1, balance, 'Amount');
+  const wallet = await walletItemOf(conv, f);
+  const reason = String(b.reason || '').trim().slice(0, 200) || `Move ${item.title} to the group wallet`;
+  const approver = lead ? f.treasurer : f.officiatingAdmin;
+  const w = await GroupWithdrawal.create({
+    conversation: conv._id,
+    item: item._id,
+    requestedBy: userId,
+    amount,
+    fee: 0,
+    destination: { kind: 'wallet', name: 'Group wallet', registered: true },
+    reason,
+    approvers: [approver],
+    expiresAt: new Date(Date.now() + REQUEST_TTL_MS),
+  });
+  const names = await namesOf([userId, approver]);
+  const word = await leadWord(f);
+  await card(
+    conv,
+    'move_requested',
+    `${names.get(sid(userId))} (${lead ? word : 'treasurer'}) asked to move ${money(amount)} from ${item.title} to the group wallet${item.beneficiary && item.beneficiary.kind !== 'wallet' ? ` instead of ${item.beneficiary.name}` : ''}. Waiting for ${names.get(sid(approver))} (${lead ? 'treasurer' : word}) to agree. Signatories aren’t needed: the money stays in the group.`,
+    { item: String(item._id), amount }
+  );
+  emitToUser(approver, GROUP_FINANCE_UPDATE, { conversationId: String(conv._id), approvalNeeded: String(w._id) });
+  notify(conv);
+  return { ...w.toObject(), wallet: String(wallet._id) };
+}
+
 export async function requestWithdrawal(userId, conversationId, b) {
+  if (b?.destination?.kind === 'wallet') return requestMove(userId, conversationId, { ...b, item: b.item });
   const conv = await groupFor(conversationId, userId);
   const f = await financeOf(conv);
   if (sid(f.treasurer) !== sid(userId)) throw new HttpError(403, 'Only the treasurer can request a withdrawal'); // MNY-02
@@ -1003,7 +1196,7 @@ export async function requestWithdrawal(userId, conversationId, b) {
   if (!(await isVerified(userId))) throw new HttpError(403, 'Your ID verification is being reviewed again. Withdrawals wait until it’s approved.');
   const fz = await freeze(conv._id);
   if (fz.frozen) throw new HttpError(409, fz.disputes ? 'Withdrawals are paused while a dispute is open' : 'Withdrawals are paused while a vote is open'); // AT-19
-  if (await GroupWithdrawal.exists({ conversation: conv._id, status: { $in: OPEN_WITHDRAWAL } })) throw new HttpError(409, 'Another request is still open (one at a time)');
+  if (await GroupWithdrawal.exists({ conversation: conv._id, status: { $in: OPEN_WITHDRAWAL }, 'destination.kind': { $ne: 'wallet' } })) throw new HttpError(409, 'Another request is still open (one at a time)');
   if (f.lastWithdrawalAt && +f.lastWithdrawalAt + WITHDRAW_GAP_MS > Date.now()) throw new HttpError(429, 'Wait 30 minutes between withdrawal requests'); // MNY-07, AT-20
 
   const item = await GroupItem.findOne({ _id: objectId(b.item, 'item'), conversation: conv._id });
@@ -1080,7 +1273,7 @@ export async function decideWithdrawal(userId, withdrawalId, { decision, pin, de
   if (w.approvals.some((a) => sid(a.user) === sid(userId))) throw new HttpError(409, 'You’ve already decided');
   if (!['approve', 'reject'].includes(decision)) throw new HttpError(400, 'Approve or reject');
   const wallet = await requireWallet(userId, { withPin: true });
-  if (decision === 'approve' && !(await isVerified(userId))) {
+  if (decision === 'approve' && w.destination.kind !== 'wallet' && !(await isVerified(userId))) {
     // Not ID-verified (yet): may approve payouts within the unverified limit only.
     const cap = groupUnverifiedCap(await settings());
     if (w.amount + (w.fee || 0) > cap) throw new HttpError(403, `Payouts above ${money(cap)} need your ID verified. Verify your ID (or wait for its review) to approve this one.`);
@@ -1094,7 +1287,7 @@ export async function decideWithdrawal(userId, withdrawalId, { decision, pin, de
   if (!r.modifiedCount) throw new HttpError(409, 'It changed meanwhile. Reload.');
   const names = await namesOf([userId]);
   if (decision === 'reject') {
-    await card(conv, 'withdrawal_rejected', `${names.get(sid(userId))} rejected the request to pay ${money(w.amount)} to ${w.destination.name}. Nothing was paid.`, { item: String(w.item) });
+    await card(conv, 'withdrawal_rejected', w.destination.kind === 'wallet' ? `${names.get(sid(userId))} didn’t agree to move ${money(w.amount)} to the group wallet. Nothing moved.` : `${names.get(sid(userId))} rejected the request to pay ${money(w.amount)} to ${w.destination.name}. Nothing was paid.`, { item: String(w.item) });
     notify(conv);
     return;
   }
@@ -1120,6 +1313,7 @@ async function execute(w) {
   const conv = await Conversation.findById(w.conversation);
   if (!conv) return;
   const f = await financeOf(conv);
+  if (w.destination.kind === 'wallet') return executeMove(w, conv, f);
   if ((await freeze(conv._id)).frozen || f.state !== 'active' || memberIds(conv).length < 3) return; // the sweeper tries again
   const claimed = await GroupWithdrawal.updateOne({ _id: w._id, status: 'waiting' }, { $set: { status: 'executing' } });
   if (!claimed.modifiedCount) return;
@@ -1155,6 +1349,29 @@ async function execute(w) {
     await GroupWithdrawal.updateOne({ _id: w._id, status: 'executing', txn: { $exists: false } }, { $set: { status: 'failed', resultNote: msg } });
     await card(conv, 'withdrawal_failed', `The payment of ${money(w.amount)} to ${w.destination.name} couldn’t be made: ${msg}. Nothing left the pot.`, { item: String(w.item) });
     if (!(e instanceof InsufficientFunds)) console.error('[group finance] execute', e);
+  }
+  notify(conv);
+}
+
+/** A move into the group wallet, once agreed. From then on the item's money goes to the group wallet. */
+async function executeMove(w, conv, f) {
+  const claimed = await GroupWithdrawal.updateOne({ _id: w._id, status: 'waiting' }, { $set: { status: 'executing' } });
+  if (!claimed.modifiedCount) return;
+  const item = await GroupItem.findById(w.item);
+  try {
+    const wallet = await walletItemOf(conv, f);
+    if (!item || !wallet) throw new Error('The group wallet isn’t available');
+    const t = await moveToWallet(conv, item, wallet, w.amount, { actor: w.requestedBy, note: w.reason });
+    await GroupWithdrawal.updateOne({ _id: w._id }, { $set: { status: 'done', txn: t._id } });
+    // Redirected: anything still to come in goes to the group wallet too.
+    await GroupItem.updateOne({ _id: item._id }, { $set: { beneficiary: { kind: 'wallet', name: 'Group wallet' }, autoTransfer: true }, ...(item.transfer?.status === 'failed' && { $unset: { transfer: 1 } }) });
+    const names = await namesOf([w.requestedBy, ...w.approvals.map((a) => a.user)]);
+    await card(conv, 'move_done', `${money(w.amount)} from ${item.title} moved to the group wallet. Asked by ${names.get(sid(w.requestedBy))}, agreed by ${w.approvals.map((a) => names.get(sid(a.user))).join(', ')}.${item.status === 'active' ? ` Anything more paid to ${item.title} goes to the group wallet too.` : ''}`, { item: String(item._id), amount: w.amount });
+    if (['completed', 'terminated'].includes(item.status)) await settleItem(item._id);
+  } catch (e) {
+    const msg = e instanceof InsufficientFunds ? `Not enough in ${item?.title || 'the item'} any more` : e.message;
+    await GroupWithdrawal.updateOne({ _id: w._id, status: 'executing' }, { $set: { status: 'failed', resultNote: msg } });
+    await card(conv, 'withdrawal_failed', `Moving ${money(w.amount)} to the group wallet didn’t work: ${msg}. Nothing moved.`, { item: String(w.item) });
   }
   notify(conv);
 }
@@ -1320,8 +1537,29 @@ export async function decideHistory(userId, requestId, { approve }) {
 /** "3 active" tags for the chat list. */
 export async function activeCounts(userId) {
   const convs = await Conversation.find({ type: 'group', 'participants.user': userId }, '_id').lean();
-  const rows = await GroupItem.aggregate([{ $match: { conversation: { $in: convs.map((c) => c._id) }, status: { $in: ['pending', 'active'] } } }, { $group: { _id: '$conversation', n: { $sum: 1 } } }]);
+  const rows = await GroupItem.aggregate([{ $match: { conversation: { $in: convs.map((c) => c._id) }, type: { $ne: 'wallet' }, status: { $in: ['pending', 'active'] } } }, { $group: { _id: '$conversation', n: { $sum: 1 } } }]);
   return Object.fromEntries(rows.map((r) => [String(r._id), r.n]));
+}
+
+// An admin in charge whose ID is approved becomes the officiating admin of groups with payments on.
+verificationHooks.approved = async (userId) => {
+  for (const f of await GroupFinance.find({ officiatingAdmin: userId, state: { $in: ['active_locked', 'active'] }, leadTitle: { $ne: 'acting' } })) {
+    const conv = await Conversation.findById(f.conversation);
+    if (!conv) continue;
+    const names = await namesOf([userId]);
+    await card(conv, 'lead_verified', `${names.get(sid(userId))}’s ID is verified: they’re now the officiating admin.`);
+    notify(conv);
+  }
+};
+
+/** Once at startup: the title is worked out from verification now, not stored on approval. */
+export async function upgradeGroupFinance() {
+  await GroupFinance.updateMany({ leadTitle: 'officiating' }, { $unset: { leadTitle: 1 } });
+  // Groups with payments on get their group wallet.
+  for (const f of await GroupFinance.find({ state: { $in: ['active_locked', 'active'] } })) {
+    const conv = await Conversation.findById(f.conversation);
+    if (conv) await walletItemOf(conv, f);
+  }
 }
 
 // ---------------------------------------------------------------- the sweeper
@@ -1354,7 +1592,7 @@ export function startGroupFinanceSweeper() {
         const r = await GroupWithdrawal.updateOne({ _id: w._id, status: 'requested' }, { $set: { status: 'expired' } });
         const conv = r.modifiedCount && (await Conversation.findById(w.conversation));
         if (conv) {
-          await card(conv, 'withdrawal_expired', `The request to pay ${money(w.amount)} to ${w.destination.name} expired without every approval. Nothing was paid.`, { item: String(w.item) });
+          await card(conv, 'withdrawal_expired', w.destination.kind === 'wallet' ? `The request to move ${money(w.amount)} to the group wallet expired. Nothing moved.` : `The request to pay ${money(w.amount)} to ${w.destination.name} expired without every approval. Nothing was paid.`, { item: String(w.item) });
           notify(conv);
         }
       }
@@ -1372,11 +1610,14 @@ export function startGroupFinanceSweeper() {
           await card(conv, 'item_terminated', `${item.title} missed its target (${money(item.raised)} of ${money(item.target)}). It was all or nothing, so everyone will be refunded after 24 hours.`, { item: String(item._id) });
         } else {
           await GroupItem.updateOne({ _id: item._id, status: 'active' }, { $set: { status: 'completed', completedAt: now } });
-          await card(conv, 'item_completed', `${item.title} reached its deadline with ${money(item.raised)} raised. The treasurer can release it to ${item.beneficiary?.name || 'the beneficiary'} (with approvals).`, { item: String(item._id) });
+          await card(conv, 'item_completed', `${item.title} reached its deadline with ${money(item.raised)} raised.${item.autoTransfer ? '' : ` The money goes to ${payToText(item)}.`}`, { item: String(item._id) });
+          await settleItem(item._id);
         }
         notify(conv);
       }
       for (const item of await GroupItem.find({ 'refund.status': 'notice', 'refund.after': { $lte: now } }).limit(10)) await runRefund(item);
+      // Automatic transfers that had to wait (a dispute, a vote, a payout in progress).
+      for (const item of await GroupItem.find({ 'transfer.status': 'waiting' }, '_id').limit(20).lean()) await settleItem(item._id);
     } catch (e) {
       console.error('[group finance sweeper]', e.message);
     }

@@ -23,6 +23,7 @@ const KIND = {
   group_withdrawal: 'Group payout (M-Pesa)',
   group_send: 'Group send (wallet)',
   group_refund: 'Group refund',
+  group_move: 'Moved to the group wallet',
 };
 const STATE = { off: 'Off', member_vote: 'Members voting', platform_review: 'Waiting for review', active_locked: 'On (roles pending)', active: 'On', rejected: 'Rejected' };
 const fmtTime = (d) => (d ? new Date(d).toLocaleString('en-KE', { timeZone: 'Africa/Nairobi', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '');
@@ -337,6 +338,7 @@ async function groupTransactions(groups, from, to, max) {
     else if (t.kind === 'group_withdrawal') Object.assign(row, { what: `Paid to M-Pesa${t.fee ? ` (+ fee ${kes(t.fee)})` : ''}`, who: `${t.phone || ''} · by ${n(t.user)} (treasurer)`, out: t.amount + (t.fee || 0) });
     else if (t.kind === 'group_send') Object.assign(row, { what: 'Sent to a member’s wallet', who: `${n(t.toUser)} · by ${n(t.user)} (treasurer)`, out: t.amount });
     else if (t.kind === 'group_refund') Object.assign(row, { what: 'Refund', who: n(t.user), out: t.amount, note: '' });
+    else if (t.kind === 'group_move') Object.assign(row, { what: 'Moved to the group wallet (stays in the group)', who: n(t.user) });
     else Object.assign(row, { what: KIND[t.kind] || t.kind, who: n(t.user) });
     return row;
   });
