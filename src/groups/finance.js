@@ -513,7 +513,7 @@ export async function financeView(conv, userId) {
     withdrawalBlockers: canRequest,
     unverifiedCap: groupUnverifiedCap(await settings()),
     // Some approver isn't ID-verified yet: payouts (amount + fee) can't go above unverifiedCap.
-    payoutsLimited: [f.officiatingAdmin, ...f.signatories].filter(Boolean).some((a) => !verified.has(sid(a))),
+    payoutsLimited: [f.treasurer, f.officiatingAdmin, ...f.signatories].filter(Boolean).some((a) => !verified.has(sid(a))),
     limit: financeActive(f) || f.state !== 'off' ? await (async () => { const l = await groupLimit(conv, f); return { ...l, text: l.limited ? limitText(l) : '' }; })() : null,
     limits: { itemsPerType: ITEM_LIMIT, documentAbove: DOCUMENT_ABOVE },
     me: {
@@ -735,17 +735,16 @@ if (!financeActive(f)) throw new HttpError(409, 'Group payments must be approved
   if (treasurer && sid(treasurer) === sid(userId)) throw new HttpError(400, 'You can’t be the treasurer: the treasurer must not be an admin'); // AT-08
   if (signatories.length !== need) throw new HttpError(400, need ? `Choose exactly ${need} signator${need === 1 ? 'y' : 'ies'} (you count as one)` : 'No signatory place is empty');
   if (treasurer && signatories.includes(treasurer)) throw new HttpError(400, 'The treasurer can’t also be a signatory'); // AT-09, GRP-10
+  if (treasurer && has(f.signatories, treasurer)) throw new HttpError(400, 'That person is already a signatory: one person can’t be both treasurer and signatory');
   if (signatories.includes(sid(userId))) throw new HttpError(400, 'You’re already a signatory as officiating admin');
   if (signatories.some((x) => has(f.signatories, x) || sid(f.treasurer) === x)) throw new HttpError(400, 'Choose someone who doesn’t already have a money role');
   for (const id of [treasurer, ...signatories].filter(Boolean)) if (!members.includes(id)) throw new HttpError(400, 'Everyone you choose must be in the group');
   if (treasurer && isChatAdmin(conv, treasurer)) throw new HttpError(400, 'The treasurer must not be an admin of the group');
   const names = await namesOf([treasurer, ...signatories, userId].filter(Boolean));
-  const verified = await verifiedSet([treasurer, ...signatories].filter(Boolean));
   for (const id of [treasurer, ...signatories].filter(Boolean)) {
     if (!(await walletOf(id))) throw new HttpError(400, `${names.get(id)} hasn’t turned on payments yet`);
-    // The treasurer must be ID-verified; signatories may verify later (until then the group stays
-    // limited, and they can approve only payouts within the limit).
-    if (id === treasurer && !verified.has(id)) throw new HttpError(400, `${names.get(id)} must verify their ID first to be treasurer (they can do it from this group’s payments screen)`);
+    // ID verification can come later for everyone: until they verify, the group stays limited and
+    // they can ask for or approve only payouts within the limit.
   }
   const threshold = f.request?.threshold || 0.51;
   const votes = [];
@@ -1193,7 +1192,6 @@ export async function requestWithdrawal(userId, conversationId, b) {
   if (f.state !== 'active') throw new HttpError(409, 'Withdrawals unlock when the treasurer and signatories are approved'); // MNY-05, AT-07
   if (memberIds(conv).length < 3) throw new HttpError(409, 'Payments paused: a group needs at least 3 members'); // GRP-08
   await requireWallet(userId);
-  if (!(await isVerified(userId))) throw new HttpError(403, 'Your ID verification is being reviewed again. Withdrawals wait until it’s approved.');
   const fz = await freeze(conv._id);
   if (fz.frozen) throw new HttpError(409, fz.disputes ? 'Withdrawals are paused while a dispute is open' : 'Withdrawals are paused while a vote is open'); // AT-19
   if (await GroupWithdrawal.exists({ conversation: conv._id, status: { $in: OPEN_WITHDRAWAL }, 'destination.kind': { $ne: 'wallet' } })) throw new HttpError(409, 'Another request is still open (one at a time)');
@@ -1236,10 +1234,12 @@ export async function requestWithdrawal(userId, conversationId, b) {
   const approvers = [f.officiatingAdmin, ...f.signatories].filter((a) => a && sid(a) !== sid(userId));
   if (!approvers.length) throw new HttpError(409, 'There’s nobody to approve this');
   // Approvers not yet ID-verified can approve only payouts within the unverified limit.
-  const ok = await verifiedSet(approvers);
+  // The same for a treasurer not yet verified: they can ask only within the limit.
   const cap = groupUnverifiedCap(s);
-  if (amount + fee > cap && approvers.some((a) => !ok.has(sid(a)))) {
-    throw new HttpError(409, `Payouts above ${money(cap)} need every approver ID-verified. Ask for ${money(Math.max(0, cap - fee))} or less, or wait until they verify.`);
+  if (amount + fee > cap) {
+    const ok = await verifiedSet([userId, ...approvers]);
+    if (!ok.has(sid(userId))) throw new HttpError(403, `Payouts above ${money(cap)} need your ID verified. Ask for ${money(Math.max(0, cap - fee))} or less, or verify your ID first.`);
+    if (approvers.some((a) => !ok.has(sid(a)))) throw new HttpError(409, `Payouts above ${money(cap)} need every approver ID-verified. Ask for ${money(Math.max(0, cap - fee))} or less, or wait until they verify.`);
   }
   const key = b.key ? String(b.key).slice(0, 80) : undefined;
   let w;
